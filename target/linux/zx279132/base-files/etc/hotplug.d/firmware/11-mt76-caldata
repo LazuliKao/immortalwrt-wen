@@ -72,38 +72,206 @@ zte_paramtag_read_mac() {
 	[ -n "$mac" ] && echo "$mac"
 }
 
+zte_try_mount_caldata() {
+	local part="$1"
+	local out="$2"
+	local mtd_idx mnt
+
+	mtd_idx=$(find_mtd_index "$part")
+	[ -n "$mtd_idx" ] || return 1
+
+	mnt=$(mktemp -d /tmp/wlan_fw.XXXXXX) || return 1
+	if mount -t jffs2 -o ro "/dev/mtdblock${mtd_idx}" "$mnt" 2>/dev/null; then
+		if [ -f "$mnt/caldata" ]; then
+			dd if="$mnt/caldata" of="$out" bs=4096 count=1 2>/dev/null
+		fi
+		umount "$mnt" 2>/dev/null
+	fi
+	rmdir "$mnt" 2>/dev/null
+
+	caldata_valid "1679" "$out"
+}
+
+zte_raw_jffs2_extract_caldata() {
+	local src="$1"
+	local max_bytes="$2"
+	local out="$3"
+	local work
+
+	[ -e "$src" ] || return 1
+	command -v ucode >/dev/null 2>&1 || return 1
+
+	work=$(mktemp -d /tmp/wlan_raw.XXXXXX) || return 1
+	ucode -e '
+		import { open, readfile, writefile, stat } from "fs";
+
+		let src = ARGV[0];
+		let max_bytes = +ARGV[1];
+		let work = ARGV[2];
+		let out_file = ARGV[3];
+
+		function u16le(s, p) {
+			return ord(s, p) | (ord(s, p + 1) << 8);
+		}
+		function u32le(s, p) {
+			return ord(s, p) | (ord(s, p + 1) << 8) | (ord(s, p + 2) << 16) | (ord(s, p + 3) * 16777216);
+		}
+
+		let fp = open(src, "r");
+		if (!fp) exit(1);
+
+		let buf = "";
+		let remain = max_bytes;
+		while (remain > 0) {
+			let want = remain > 65536 ? 65536 : remain;
+			let chunk = fp.read(want);
+			if (!chunk || length(chunk) == 0) break;
+			buf += chunk;
+			remain -= length(chunk);
+		}
+		fp.close();
+
+		let n = length(buf);
+		let pos = 0;
+		let target_ino = 0;
+		let best_dver = -1;
+		let nodes = [];
+
+		while (pos + 12 <= n) {
+			let magic = u16le(buf, pos);
+			if (magic != 0x1985) {
+				if (magic == 0xffff && (pos + 256) <= n && u16le(buf, pos + 254) == 0xffff)
+					pos = (pos + 256) & ~255;
+				else
+					pos += 4;
+				continue;
+			}
+
+			let ntype = u16le(buf, pos + 2);
+			let totlen = u32le(buf, pos + 4);
+			if (totlen < 12 || pos + totlen > n) {
+				pos += 4;
+				continue;
+			}
+
+			if (ntype == 0xe001 && totlen >= 40) {
+				let pino = u32le(buf, pos + 12);
+				let ver = u32le(buf, pos + 16);
+				let ino = u32le(buf, pos + 20);
+				let nsize = ord(buf, pos + 28);
+				if (pino == 1 && 40 + nsize <= totlen && ino != 0 && substr(buf, pos + 40, nsize) == "caldata") {
+					if (ver >= best_dver) {
+						best_dver = ver;
+						target_ino = ino;
+					}
+				}
+			} else if (ntype == 0xe002 && totlen >= 68) {
+				let ino = u32le(buf, pos + 12);
+				let ver = u32le(buf, pos + 16);
+				let doff = u32le(buf, pos + 44);
+				let csize = u32le(buf, pos + 48);
+				let dsize = u32le(buf, pos + 52);
+				let compr = ord(buf, pos + 56);
+				if (dsize > 0 && doff < 4096 && 68 + csize <= totlen) {
+					push(nodes, {
+						ino: ino,
+						ver: ver,
+						doff: doff,
+						csize: csize,
+						dsize: dsize,
+						compr: compr,
+						pos: pos + 68
+					});
+				}
+			}
+
+			pos += (totlen + 3) & ~3;
+		}
+
+		if (target_ino == 0) exit(2);
+
+		let inodes = filter(nodes, x => x.ino == target_ino);
+		if (length(inodes) == 0) exit(3);
+
+		sort(inodes, (a, b) => a.ver - b.ver);
+
+		let out_bytes = [];
+		for (let i = 0; i < 4096; i++)
+			push(out_bytes, 0);
+
+		let gz_hdr = "\x1f\x8b\x08\x00\x00\x00\x00\x00\x00\x03";
+		let wrote = 0;
+		for (let nd in inodes) {
+			let data = "";
+			if (nd.compr == 0) {
+				data = substr(buf, nd.pos, nd.dsize);
+			} else if (nd.compr == 4) {
+				for (let i = 0; i < nd.dsize && nd.doff + i < 4096; i++)
+					out_bytes[nd.doff + i] = 0;
+				wrote++;
+				continue;
+			} else if (nd.compr == 6 && nd.csize > 2) {
+				let gz_path = work + "/n.gz";
+				let raw_path = work + "/n.bin";
+				writefile(gz_path, gz_hdr + substr(buf, nd.pos + 2, nd.csize - 2));
+				system(sprintf("gzip -dc %s 2>/dev/null | dd bs=1 count=%d of=%s 2>/dev/null", gz_path, nd.dsize, raw_path));
+				data = readfile(raw_path);
+				if (!data) continue;
+			} else {
+				continue;
+			}
+
+			let dlen = length(data);
+			for (let i = 0; i < dlen && nd.doff + i < 4096; i++)
+				out_bytes[nd.doff + i] = ord(data, i);
+			wrote++;
+		}
+
+		if (wrote == 0) exit(4);
+
+		let s = "";
+		for (let i = 0; i < 4096; i++)
+			s += chr(out_bytes[i]);
+		writefile(out_file, s);
+	' "$src" "$max_bytes" "$work" "$out"
+	local rc=$?
+	rm -rf "$work"
+	[ "$rc" -eq 0 ] && caldata_valid "1679" "$out"
+}
+
 [ "$FIRMWARE" = "mediatek/mt7916_eeprom.bin" ] || exit 1
 
 case "$(board_name)" in
 zte,g7615-cmcc|\
 zte,g7615-ct|\
 zte,hx5-fm1pro)
-	mtd_idx=$(find_mtd_index "wlan")
-	[ -n "$mtd_idx" ] || caldata_die "no wlan mtd partition found"
+	tmp_ee=$(mktemp /tmp/mt7916_ee.XXXXXX) || exit 1
+	found=0
 
-	mnt=$(mktemp -d /tmp/wlan_fw.XXXXXX) || exit 1
-	tmp_ee=$(mktemp /tmp/mt7916_ee.XXXXXX) || { rmdir "$mnt" 2>/dev/null; exit 1; }
-
-	if ! mount -t jffs2 -o ro "/dev/mtdblock${mtd_idx}" "$mnt" 2>/dev/null; then
-		rm -f "$tmp_ee"
-		rmdir "$mnt" 2>/dev/null
-		caldata_die "failed to mount wlan jffs2"
+	if zte_try_mount_caldata "wlan" "$tmp_ee"; then
+		found=1
+	elif zte_try_mount_caldata "usercfg" "$tmp_ee"; then
+		found=1
+	else
+		wlan_idx=$(find_mtd_index "wlan")
+		if [ -n "$wlan_idx" ] && zte_raw_jffs2_extract_caldata "/dev/mtd${wlan_idx}" 2097152 "$tmp_ee"; then
+			found=1
+		fi
+		if [ "$found" -eq 0 ]; then
+			ucfg_idx=$(find_mtd_index "usercfg")
+			if [ -n "$ucfg_idx" ]; then
+				if zte_raw_jffs2_extract_caldata "/dev/mtd${ucfg_idx}" 2097152 "$tmp_ee"; then
+					found=1
+				elif zte_raw_jffs2_extract_caldata "/dev/mtd${ucfg_idx}" 4194304 "$tmp_ee"; then
+					found=1
+				fi
+			fi
+		fi
 	fi
 
-	if [ ! -f "$mnt/caldata" ]; then
-		umount "$mnt" 2>/dev/null
-		rmdir "$mnt" 2>/dev/null
+	if [ "$found" -ne 1 ]; then
 		rm -f "$tmp_ee"
-		caldata_die "missing /caldata in wlan partition"
-	fi
-
-	dd if="$mnt/caldata" of="$tmp_ee" bs=4096 count=1 2>/dev/null
-	umount "$mnt" 2>/dev/null
-	rmdir "$mnt" 2>/dev/null
-
-	if ! caldata_valid "1679" "$tmp_ee"; then
-		rm -f "$tmp_ee"
-		caldata_die "invalid MT7916 eeprom magic in caldata"
+		caldata_die "failed to extract valid MT7916 caldata from wlan/usercfg"
 	fi
 
 	lan_mac=$(get_mac_label_json 2>/dev/null)

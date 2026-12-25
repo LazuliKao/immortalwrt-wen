@@ -235,7 +235,7 @@ static void zx279132_pcie_common_init(struct zx279132_pcie *zp)
 		 readl(zp->phy + ZX_PHY_LOCK_STAT),
 		 readl(zp->phy + 0x01dc));
 
-	zx279132_common_ready = true;
+	WRITE_ONCE(zx279132_common_ready, true);
 out_unlock:
 	mutex_unlock(&zx279132_pcie_lock);
 }
@@ -365,6 +365,9 @@ static int zx279132_pcie_probe(struct platform_device *pdev)
 	if (IS_ERR(zp->pwr_1v0))
 		return dev_err_probe(dev, PTR_ERR(zp->pwr_1v0),
 				     "Failed to get wifi-1v0 GPIO\n");
+
+	if (port_id > 0 && !zp->ep_reset && !READ_ONCE(zx279132_common_ready))
+		return -EPROBE_DEFER;
 
 	platform_set_drvdata(pdev, zp);
 
