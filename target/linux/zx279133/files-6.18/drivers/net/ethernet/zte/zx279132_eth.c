@@ -3131,7 +3131,7 @@ static int zx279132_napi_poll(struct napi_struct *napi, int budget)
 				ndev = (sport < ZX_MAX_NP_PORTS) ?
 				       eth->np_port_to_ndev[sport] : NULL;
 
-				if (frame_va && ndev && netif_running(ndev) &&
+				if (frame_va && ndev &&
 				    pkt_len >= ETH_HLEN && pkt_len <= max_len) {
 					struct zx279132_port *zp = netdev_priv(ndev);
 					u32 hdr_skip = 0U, out_len = pkt_len;
@@ -3143,6 +3143,11 @@ static int zx279132_napi_poll(struct napi_struct *napi, int budget)
 						} else {
 							u16 rx_tpid = get_unaligned_be16(frame_va + 2 * ETH_ALEN);
 
+							/*
+							 * Bypass netif_running(lan1) for non-miniolt_tpid
+							 * companion frames (0x0701 OMCI / 0x0702 fttr0)
+							 * so bringing lan1 down does not break mini-OLT.
+							 */
 							if (rx_tpid != zp->miniolt_tpid) {
 								const struct zx279132_miniolt_ops *molt_ops;
 								void *molt_priv;
@@ -3202,6 +3207,9 @@ static int zx279132_napi_poll(struct napi_struct *napi, int budget)
 							}
 						}
 					}
+
+					if (!netif_running(ndev))
+						drop = true;
 
 					if (drop) {
 						u64_stats_update_begin(&zp->syncp);
@@ -4585,14 +4593,20 @@ void zx279132_eth_miniolt_unregister(void *priv)
 	RCU_INIT_POINTER(eth->miniolt_ops, NULL);
 	synchronize_rcu();
 	/*
-	 * Flush any skbs referencing fttr0 that may remain in eth->napi's
-	 * GRO hash across poll boundaries before fttr0 is torn down.
-	 * Re-schedule NAPI afterward in case IDM IRQ masked while disabled.
+	 * Flush any skbs referencing fttr0 out of eth->napi's GRO hash, then
+	 * run a synchronized poll cycle so core __napi_poll() unconditionally
+	 * drains napi->rx_list via gro_normal_list() using only exported APIs.
+	 * Re-schedule afterward in case IDM IRQ masked while disabled.
 	 */
 	napi_disable(&eth->napi);
 	local_bh_disable();
 	napi_gro_flush(&eth->napi, false);
 	local_bh_enable();
+	napi_enable(&eth->napi);
+	local_bh_disable();
+	napi_schedule(&eth->napi);
+	local_bh_enable();
+	napi_disable(&eth->napi);
 	napi_enable(&eth->napi);
 	napi_schedule(&eth->napi);
 	WRITE_ONCE(eth->miniolt_priv, NULL);
@@ -4602,11 +4616,14 @@ EXPORT_SYMBOL_GPL(zx279132_eth_miniolt_unregister);
 bool zx279132_eth_miniolt_bound(void *priv)
 {
 	struct zx279132_eth *eth;
+	bool bound;
 
-	guard(mutex)(&zx279132_eth_pon_lock);
-	eth = zx279132_eth_singleton;
-	return eth && eth->miniolt_priv == priv &&
-	       rcu_access_pointer(eth->miniolt_ops);
+	rcu_read_lock();
+	eth = READ_ONCE(zx279132_eth_singleton);
+	bound = eth && READ_ONCE(eth->miniolt_priv) == priv &&
+		rcu_dereference(eth->miniolt_ops);
+	rcu_read_unlock();
+	return bound;
 }
 EXPORT_SYMBOL_GPL(zx279132_eth_miniolt_bound);
 
