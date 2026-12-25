@@ -2783,6 +2783,7 @@ static void zx279132_adjust_link(struct net_device *ndev)
 static void zx279132_wake_tx_queues(struct zx279132_eth *eth)
 {
 	const struct zx279132_pon_np_ops *ops;
+	const struct zx279132_miniolt_ops *molt_ops;
 	int i;
 
 	for (i = 0; i < eth->nr_ports; i++) {
@@ -2797,12 +2798,16 @@ static void zx279132_wake_tx_queues(struct zx279132_eth *eth)
 	ops = rcu_dereference(eth->pon_ops);
 	if (ops && ops->set_tx_queue)
 		ops->set_tx_queue(READ_ONCE(eth->pon_priv), false);
+	molt_ops = rcu_dereference(eth->miniolt_ops);
+	if (molt_ops && molt_ops->set_tx_queue)
+		molt_ops->set_tx_queue(READ_ONCE(eth->miniolt_priv), false);
 	rcu_read_unlock();
 }
 
 static void zx279132_stop_tx_queues(struct zx279132_eth *eth)
 {
 	const struct zx279132_pon_np_ops *ops;
+	const struct zx279132_miniolt_ops *molt_ops;
 	int i;
 
 	for (i = 0; i < eth->nr_ports; i++) {
@@ -2816,56 +2821,77 @@ static void zx279132_stop_tx_queues(struct zx279132_eth *eth)
 	ops = rcu_dereference(eth->pon_ops);
 	if (ops && ops->set_tx_queue)
 		ops->set_tx_queue(READ_ONCE(eth->pon_priv), true);
+	molt_ops = rcu_dereference(eth->miniolt_ops);
+	if (molt_ops && molt_ops->set_tx_queue)
+		molt_ops->set_tx_queue(READ_ONCE(eth->miniolt_priv), true);
 	rcu_read_unlock();
 }
 
 static void zx279132_tx_reclaim(struct zx279132_eth *eth, int budget)
 {
-	u16 hw_done, done_cnt, inflight, i;
+	struct sk_buff *skbs[ZX_TX_RECLAIM_BATCH];
+	void *bufs[ZX_TX_RECLAIM_BATCH];
+	u16 max_batches = budget ? (ZX_RING_DESC_DEPTH / ZX_TX_RECLAIM_BATCH) : 1U;
+	u16 b;
 
-	spin_lock_bh(&eth->tx_lock);
-	hw_done = idm_r(eth, IDM_CPU_TX_DONE) & 0xffffU;
-	done_cnt = (u16)(hw_done - eth->tx_hw_done_last);
-	inflight = (u16)(eth->tx_prod - eth->tx_cons);
-	if (done_cnt > inflight)
-		done_cnt = inflight;
+	for (b = 0; b < max_batches; b++) {
+		u16 hw_done, done_cnt, inflight, batch, i;
+		u16 n_skb = 0, n_buf = 0;
 
-	for (i = 0; i < done_cnt; i++) {
-		u32 slot = eth->tx_cons & (ZX_RING_DESC_DEPTH - 1U);
-		struct sk_buff *skb = eth->tx_skb[slot];
-		void *buf = eth->tx_buf[slot];
-		struct net_device *ndev = eth->tx_ndev[slot];
-		u16 len = eth->tx_len[slot];
-		dma_addr_t dma = eth->tx_dma[slot];
+		spin_lock_bh(&eth->tx_lock);
+		hw_done = idm_r(eth, IDM_CPU_TX_DONE) & 0xffffU;
+		done_cnt = (u16)(hw_done - eth->tx_hw_done_last);
+		inflight = (u16)(eth->tx_prod - eth->tx_cons);
+		if (done_cnt > inflight)
+			done_cnt = inflight;
+		batch = min_t(u16, done_cnt, ZX_TX_RECLAIM_BATCH);
 
-		if (dma)
-			dma_unmap_single(eth->dev, dma, len, DMA_TO_DEVICE);
-		eth->tx_skb[slot] = NULL;
-		eth->tx_buf[slot] = NULL;
-		eth->tx_dma[slot] = 0;
-		eth->tx_ndev[slot] = NULL;
-		eth->tx_len[slot] = 0;
+		for (i = 0; i < batch; i++) {
+			u32 slot = eth->tx_cons & (ZX_RING_DESC_DEPTH - 1U);
+			struct sk_buff *skb = eth->tx_skb[slot];
+			void *buf = eth->tx_buf[slot];
+			struct net_device *ndev = eth->tx_ndev[slot];
+			u16 len = eth->tx_len[slot];
+			dma_addr_t dma = eth->tx_dma[slot];
 
-		if (ndev) {
-			struct zx279132_port *zp = netdev_priv(ndev);
+			if (dma)
+				dma_unmap_single(eth->dev, dma, len,
+						 DMA_TO_DEVICE);
+			eth->tx_skb[slot] = NULL;
+			eth->tx_buf[slot] = NULL;
+			eth->tx_dma[slot] = 0;
+			eth->tx_ndev[slot] = NULL;
+			eth->tx_len[slot] = 0;
 
-			u64_stats_update_begin(&zp->syncp);
-			zp->tx_packets++;
-			zp->tx_bytes += len;
-			u64_stats_update_end(&zp->syncp);
+			if (ndev) {
+				struct zx279132_port *zp = netdev_priv(ndev);
+
+				u64_stats_update_begin(&zp->syncp);
+				zp->tx_packets++;
+				zp->tx_bytes += len;
+				u64_stats_update_end(&zp->syncp);
+			}
+			if (skb)
+				skbs[n_skb++] = skb;
+			if (buf)
+				bufs[n_buf++] = buf;
+
+			eth->tx_cons++;
+			eth->tx_hw_done_last++;
 		}
-		if (skb)
-			napi_consume_skb(skb, budget);
-		if (buf)
-			kfree(buf);
 
-		eth->tx_cons++;
-		eth->tx_hw_done_last++;
+		if ((u16)(eth->tx_prod - eth->tx_cons) <= ZX_TX_WAKE_THRESH)
+			zx279132_wake_tx_queues(eth);
+		spin_unlock_bh(&eth->tx_lock);
+
+		for (i = 0; i < n_skb; i++)
+			napi_consume_skb(skbs[i], budget);
+		for (i = 0; i < n_buf; i++)
+			kfree(bufs[i]);
+
+		if (batch < ZX_TX_RECLAIM_BATCH)
+			break;
 	}
-
-	if ((u16)(eth->tx_prod - eth->tx_cons) <= ZX_TX_WAKE_THRESH)
-		zx279132_wake_tx_queues(eth);
-	spin_unlock_bh(&eth->tx_lock);
 }
 
 static enum hrtimer_restart zx279132_tx_timer_fn(struct hrtimer *t)
@@ -2906,6 +2932,51 @@ static void zx279132_bp_flush_refill(struct zx279132_eth *eth,
 		norm_cnt -= nc;
 		jumbo_cnt -= jc;
 	}
+}
+
+/*
+ * Try to build a zero-copy page_pool SKB from @*norm_page and replenish the
+ * hardware BP ring with a replacement page. Must run strictly inside the
+ * single-threaded NAPI poll context (norm_in_hw uses non-atomic bitops).
+ * On failure returns NULL and leaves @*norm_page intact for normal refill.
+ */
+static struct sk_buff *zx279132_rx_build_zc_skb(struct zx279132_eth *eth,
+						struct page **norm_page,
+						u32 *norm_refill,
+						unsigned int pkt_len,
+						unsigned int copybreak)
+{
+	struct page *new_page;
+	struct sk_buff *skb;
+	u32 new_pa;
+
+	if (unlikely(!*norm_page || pkt_len <= copybreak ||
+		     pkt_len > ZX_BP_NORM_MAX_LEN))
+		return NULL;
+
+	new_page = zx279132_alloc_norm_page(eth, &new_pa);
+	if (unlikely(!new_page))
+		return NULL;
+
+	skb = napi_build_skb(page_address(*norm_page), PAGE_SIZE);
+	if (unlikely(!skb)) {
+		u32 new_pfn = (new_pa >> PAGE_SHIFT) - (u32)ZX_DDR_BASE_PFN;
+
+		if (new_pfn < ZX_DDR_MAX_PFNS)
+			__clear_bit(new_pfn, eth->norm_in_hw);
+		page_pool_put_full_page(eth->norm_page_pool, new_page, false);
+		return NULL;
+	}
+
+	eth->norm_bp_va[eth->norm_wr_idx] = cpu_to_be32(new_pa);
+	eth->norm_wr_idx = (eth->norm_wr_idx + 1U) & (ZX_BP_RING_DEPTH - 1U);
+	(*norm_refill)++;
+	*norm_page = NULL;
+
+	skb_mark_for_recycle(skb);
+	skb_reserve(skb, ZX_RX_HEADROOM);
+	__skb_put(skb, pkt_len);
+	return skb;
 }
 
 static int zx279132_napi_poll(struct napi_struct *napi, int budget)
@@ -3015,52 +3086,27 @@ static int zx279132_napi_poll(struct napi_struct *napi, int budget)
 					rcu_dereference(eth->wifi_devs[wslot]);
 
 				if (likely(wifi_dev && netif_running(wifi_dev))) {
-					struct page *new_page;
-					u32 new_pa;
+					struct sk_buff *skb =
+						zx279132_rx_build_zc_skb(eth,
+									 &norm_page,
+									 &norm_refill,
+									 pkt_len,
+									 0U);
 
-					new_page = zx279132_alloc_norm_page(eth,
-									    &new_pa);
-					if (likely(new_page)) {
-						struct sk_buff *skb =
-							napi_build_skb(page_address(norm_page),
-								       PAGE_SIZE);
+					if (likely(skb)) {
+						u8 wb = READ_ONCE(eth->wifi_slot_band[wslot]) & 1U;
 
-						if (likely(skb)) {
-							u8 wb = READ_ONCE(eth->wifi_slot_band[wslot]) & 1U;
+						skb->dev = wifi_dev;
+						skb_reset_mac_header(skb);
+						skb_set_network_header(skb, ETH_HLEN);
+						skb->protocol = eth_hdr(skb)->h_proto;
+						skb->ip_summed = CHECKSUM_UNNECESSARY;
 
-							eth->norm_bp_va[eth->norm_wr_idx] =
-								cpu_to_be32(new_pa);
-							eth->norm_wr_idx =
-								(eth->norm_wr_idx + 1U) &
-								(ZX_BP_RING_DEPTH - 1U);
-							norm_refill++;
-							norm_page = NULL;
-
-							skb_mark_for_recycle(skb);
-							skb_reserve(skb, ZX_RX_HEADROOM);
-							__skb_put(skb, pkt_len);
-							skb->dev = wifi_dev;
-							skb_reset_mac_header(skb);
-							skb_set_network_header(skb, ETH_HLEN);
-							skb->protocol = eth_hdr(skb)->h_proto;
-							skb->ip_summed = CHECKSUM_UNNECESSARY;
-
-							__skb_queue_tail(&wifi_tx_list, skb);
-							wf_pkts++;
-							wf_bytes += pkt_len;
-							wf_b_pkts[wb]++;
-							wf_b_bytes[wb] += pkt_len;
-						} else {
-							u32 new_pfn = (new_pa >> PAGE_SHIFT) -
-								      (u32)ZX_DDR_BASE_PFN;
-
-							if (new_pfn < ZX_DDR_MAX_PFNS)
-								__clear_bit(new_pfn,
-									    eth->norm_in_hw);
-							page_pool_put_full_page(eth->norm_page_pool,
-										new_page, false);
-							wf_drops++;
-						}
+						__skb_queue_tail(&wifi_tx_list, skb);
+						wf_pkts++;
+						wf_bytes += pkt_len;
+						wf_b_pkts[wb]++;
+						wf_b_bytes[wb] += pkt_len;
 					} else {
 						wf_drops++;
 					}
@@ -3099,21 +3145,56 @@ static int zx279132_napi_poll(struct napi_struct *napi, int budget)
 
 							if (rx_tpid != zp->miniolt_tpid) {
 								const struct zx279132_miniolt_ops *molt_ops;
+								void *molt_priv;
 								u16 rx_tag = get_unaligned_be16(frame_va + 2 * ETH_ALEN + 2);
 								bool handled = false;
 
 								molt_ops = rcu_dereference(eth->miniolt_ops);
-								if (molt_ops && molt_ops->rx_frame)
-									handled = molt_ops->rx_frame(READ_ONCE(eth->miniolt_priv),
-												     frame_va, pkt_len,
-												     rx_tpid, rx_tag);
-								if (handled) {
-									u64_stats_update_begin(&zp->syncp);
-									zp->rx_packets++;
-									zp->rx_bytes += pkt_len;
-									u64_stats_update_end(&zp->syncp);
+								molt_priv = READ_ONCE(eth->miniolt_priv);
+								if (molt_ops && molt_priv &&
+								    molt_ops->want_rx_skb &&
+								    molt_ops->rx_data_skb &&
+								    molt_ops->want_rx_skb(molt_priv, rx_tpid)) {
+									struct sk_buff *skb = NULL;
+
+									if (likely(pkt_len >= ETH_HLEN + VLAN_HLEN)) {
+										if (!is_jumbo && norm_page) {
+											skb = zx279132_rx_build_zc_skb(eth,
+														       &norm_page,
+														       &norm_refill,
+														       pkt_len,
+														       ZX_RX_COPYBREAK);
+											if (skb) {
+												/* Strip 4B 0x0702+GEM tag in place. */
+												memmove(skb->data + VLAN_HLEN,
+													skb->data,
+													2 * ETH_ALEN);
+												skb_pull_inline(skb, VLAN_HLEN);
+											}
+										}
+										if (!skb) {
+											unsigned int inner_len = pkt_len - VLAN_HLEN;
+
+											skb = napi_alloc_skb(napi, inner_len);
+											if (likely(skb)) {
+												skb_put_data(skb, frame_va,
+													     2 * ETH_ALEN);
+												skb_put_data(skb,
+													     frame_va + 2 * ETH_ALEN + VLAN_HLEN,
+													     inner_len - 2 * ETH_ALEN);
+											}
+										}
+									}
+									molt_ops->rx_data_skb(molt_priv, napi, skb,
+											      rx_tpid, rx_tag);
 									goto skip_normal_rx;
 								}
+								if (molt_ops && molt_ops->rx_frame)
+									handled = molt_ops->rx_frame(molt_priv,
+												     frame_va, pkt_len,
+												     rx_tpid, rx_tag);
+								if (handled)
+									goto skip_normal_rx;
 								drop = true;
 							} else {
 								hdr_skip = 4U;
@@ -3127,18 +3208,38 @@ static int zx279132_napi_poll(struct napi_struct *napi, int budget)
 						zp->rx_dropped++;
 						u64_stats_update_end(&zp->syncp);
 					} else {
-						struct sk_buff *skb = napi_alloc_skb(napi, out_len);
+						struct sk_buff *skb = NULL;
+
+						if (!is_jumbo && norm_page) {
+							skb = zx279132_rx_build_zc_skb(eth,
+										       &norm_page,
+										       &norm_refill,
+										       pkt_len,
+										       ZX_RX_COPYBREAK);
+							if (skb && hdr_skip) {
+								memmove(skb->data + hdr_skip,
+									skb->data,
+									2 * ETH_ALEN);
+								skb_pull_inline(skb, hdr_skip);
+							}
+						}
+						if (!skb) {
+							skb = napi_alloc_skb(napi, out_len);
+							if (likely(skb)) {
+								if (hdr_skip) {
+									skb_put_data(skb, frame_va, 2 * ETH_ALEN);
+									skb_put_data(skb,
+										     frame_va + 2 * ETH_ALEN + hdr_skip,
+										     pkt_len - (2 * ETH_ALEN + hdr_skip));
+								} else {
+									skb_put_data(skb, frame_va, out_len);
+								}
+							}
+						}
 
 						if (likely(skb)) {
-							if (hdr_skip) {
-								skb_put_data(skb, frame_va, 2 * ETH_ALEN);
-								skb_put_data(skb,
-									     frame_va + 2 * ETH_ALEN + hdr_skip,
-									     pkt_len - (2 * ETH_ALEN + hdr_skip));
-							} else {
-								skb_put_data(skb, frame_va, out_len);
-							}
 							skb->protocol = eth_type_trans(skb, ndev);
+							skb->ip_summed = CHECKSUM_NONE;
 							napi_gro_receive(napi, skb);
 							u64_stats_update_begin(&zp->syncp);
 							zp->rx_packets++;
@@ -3860,6 +3961,8 @@ static int zx279132_register_ports(struct zx279132_eth *eth)
 		}
 
 		eth->ports[reg] = zp;
+		if (zp->miniolt_tpid && !eth->miniolt_port)
+			eth->miniolt_port = zp;
 		eth->np_port_to_ndev[zp->np_port] = ndev;
 		eth->nr_ports = max_t(int, eth->nr_ports, (int)reg + 1);
 	}
@@ -4100,14 +4203,14 @@ static void zx279132_eth_remove(struct platform_device *pdev)
 	u32 slot;
 
 	mutex_lock(&zx279132_eth_pon_lock);
+	/* Clear singleton before synchronize_rcu() so lockless TX readers exit safely. */
+	if (zx279132_eth_singleton == eth)
+		WRITE_ONCE(zx279132_eth_singleton, NULL);
 	RCU_INIT_POINTER(eth->pon_ops, NULL);
 	RCU_INIT_POINTER(eth->miniolt_ops, NULL);
 	synchronize_rcu();
 	WRITE_ONCE(eth->pon_priv, NULL);
 	WRITE_ONCE(eth->miniolt_priv, NULL);
-	/* An unregister that finds no instance must observe completed callbacks. */
-	if (zx279132_eth_singleton == eth)
-		WRITE_ONCE(zx279132_eth_singleton, NULL);
 	mutex_unlock(&zx279132_eth_pon_lock);
 
 	zx279132_woe_exit(eth);
@@ -4481,6 +4584,17 @@ void zx279132_eth_miniolt_unregister(void *priv)
 
 	RCU_INIT_POINTER(eth->miniolt_ops, NULL);
 	synchronize_rcu();
+	/*
+	 * Flush any skbs referencing fttr0 that may remain in eth->napi's
+	 * GRO hash across poll boundaries before fttr0 is torn down.
+	 * Re-schedule NAPI afterward in case IDM IRQ masked while disabled.
+	 */
+	napi_disable(&eth->napi);
+	local_bh_disable();
+	napi_gro_flush(&eth->napi, false);
+	local_bh_enable();
+	napi_enable(&eth->napi);
+	napi_schedule(&eth->napi);
 	WRITE_ONCE(eth->miniolt_priv, NULL);
 }
 EXPORT_SYMBOL_GPL(zx279132_eth_miniolt_unregister);
@@ -4496,20 +4610,209 @@ bool zx279132_eth_miniolt_bound(void *priv)
 }
 EXPORT_SYMBOL_GPL(zx279132_eth_miniolt_bound);
 
+netdev_tx_t zx279132_eth_miniolt_xmit_skb(struct sk_buff *skb, u16 tpid,
+					  u16 tag, bool replace_outer_vlan,
+					  bool *dropped)
+{
+	struct zx279132_eth *eth;
+	struct zx279132_port *zp;
+	struct zx279132_idm_tx_desc *desc;
+	dma_addr_t dma_addr;
+	unsigned int pkt_len, min_len;
+	u16 inflight;
+	u32 slot;
+
+	if (dropped)
+		*dropped = false;
+
+	if (unlikely(!skb)) {
+		if (dropped)
+			*dropped = true;
+		return NETDEV_TX_OK;
+	}
+
+	rcu_read_lock();
+	eth = READ_ONCE(zx279132_eth_singleton);
+	if (unlikely(!eth || !eth->has_chip201 ||
+		     !rcu_dereference(eth->miniolt_ops))) {
+		rcu_read_unlock();
+		goto drop;
+	}
+
+	zp = eth->miniolt_port;
+	if (unlikely(!zp)) {
+		rcu_read_unlock();
+		goto drop;
+	}
+
+	/* Reclaim and backpressure BEFORE mutating @skb so NETDEV_TX_BUSY is safe. */
+	if ((u16)(READ_ONCE(eth->tx_prod) - READ_ONCE(eth->tx_cons)) >=
+	    ZX_TX_RECLAIM_THRESH)
+		zx279132_tx_reclaim(eth, 0);
+
+	if (unlikely((u16)(READ_ONCE(eth->tx_prod) -
+			   READ_ONCE(eth->tx_cons)) >= ZX_TX_MAX_INFLIGHT)) {
+		spin_lock_bh(&eth->tx_lock);
+		if ((u16)(eth->tx_prod - eth->tx_cons) >= ZX_TX_MAX_INFLIGHT) {
+			zx279132_stop_tx_queues(eth);
+			spin_unlock_bh(&eth->tx_lock);
+			rcu_read_unlock();
+			return NETDEV_TX_BUSY;
+		}
+		spin_unlock_bh(&eth->tx_lock);
+	}
+
+	skb = skb_share_check(skb, GFP_ATOMIC);
+	if (unlikely(!skb)) {
+		rcu_read_unlock();
+		if (dropped)
+			*dropped = true;
+		return NETDEV_TX_OK;
+	}
+
+	if (unlikely(skb_linearize(skb))) {
+		rcu_read_unlock();
+		goto drop;
+	}
+
+	if (replace_outer_vlan) {
+		__be16 inner_proto = 0;
+
+		if (unlikely(skb->len < ETH_HLEN + VLAN_HLEN)) {
+			rcu_read_unlock();
+			goto drop;
+		}
+		/* Keep enough payload so stripping 0x0702 and inner VLAN leaves >= 60B. */
+		memcpy(&inner_proto, skb->data + 2 * ETH_ALEN + VLAN_HLEN,
+		       sizeof(inner_proto));
+		min_len = (inner_proto == htons(ETH_P_8021Q) ||
+			   inner_proto == htons(ETH_P_8021AD)) ?
+			  (ETH_ZLEN + 2 * VLAN_HLEN) : (ETH_ZLEN + VLAN_HLEN);
+		if (unlikely(skb_put_padto(skb, min_len))) {
+			rcu_read_unlock();
+			if (dropped)
+				*dropped = true;
+			return NETDEV_TX_OK;
+		}
+		if (unlikely(skb_ensure_writable(skb, ETH_HLEN + VLAN_HLEN))) {
+			rcu_read_unlock();
+			goto drop;
+		}
+		put_unaligned_be16(tpid, skb->data + 2 * ETH_ALEN);
+		put_unaligned_be16(tag, skb->data + 2 * ETH_ALEN + 2);
+	} else {
+		__be16 inner_proto = 0;
+
+		if (unlikely(skb->len < ETH_HLEN)) {
+			rcu_read_unlock();
+			goto drop;
+		}
+		memcpy(&inner_proto, skb->data + 2 * ETH_ALEN,
+		       sizeof(inner_proto));
+		min_len = (inner_proto == htons(ETH_P_8021Q) ||
+			   inner_proto == htons(ETH_P_8021AD)) ?
+			  (ETH_ZLEN + VLAN_HLEN) : ETH_ZLEN;
+		if (unlikely(skb_put_padto(skb, min_len))) {
+			rcu_read_unlock();
+			if (dropped)
+				*dropped = true;
+			return NETDEV_TX_OK;
+		}
+		if (unlikely(skb_cow_head(skb, VLAN_HLEN))) {
+			rcu_read_unlock();
+			goto drop;
+		}
+		__vlan_hwaccel_clear_tag(skb);
+		skb_push(skb, VLAN_HLEN);
+		memmove(skb->data, skb->data + VLAN_HLEN, 2 * ETH_ALEN);
+		put_unaligned_be16(tpid, skb->data + 2 * ETH_ALEN);
+		put_unaligned_be16(tag, skb->data + 2 * ETH_ALEN + 2);
+	}
+
+	pkt_len = skb->len;
+	if (unlikely(pkt_len > 2000U + VLAN_HLEN || pkt_len > 0x3fffU)) {
+		rcu_read_unlock();
+		goto drop;
+	}
+
+	dma_addr = dma_map_single(eth->dev, skb->data, pkt_len, DMA_TO_DEVICE);
+	if (unlikely(dma_mapping_error(eth->dev, dma_addr) ||
+		     upper_32_bits(dma_addr))) {
+		if (!dma_mapping_error(eth->dev, dma_addr))
+			dma_unmap_single(eth->dev, dma_addr, pkt_len,
+					 DMA_TO_DEVICE);
+		rcu_read_unlock();
+		goto drop;
+	}
+
+	spin_lock_bh(&eth->tx_lock);
+	inflight = (u16)(eth->tx_prod - eth->tx_cons);
+	if (unlikely(inflight >= ZX_TX_MAX_INFLIGHT)) {
+		/* @skb is already mutated here; drop instead of returning BUSY. */
+		zx279132_stop_tx_queues(eth);
+		spin_unlock_bh(&eth->tx_lock);
+		dma_unmap_single(eth->dev, dma_addr, pkt_len, DMA_TO_DEVICE);
+		rcu_read_unlock();
+		goto drop;
+	}
+
+	slot = eth->tx_prod & (ZX_RING_DESC_DEPTH - 1U);
+	desc = &eth->tx_rings_va[slot];
+	memset(desc, 0, sizeof(*desc));
+	desc->buf_pa = cpu_to_le32((u32)dma_addr);
+	desc->len_type = cpu_to_le16(((u16)pkt_len & 0x3fffU) << 1);
+	desc->offset = 0;
+	desc->inport_flags = 0x0fU;
+	desc->outport_ctrl = 0x40U | (zp->np_port & 0x3fU);
+	if (tpid == 0x0701U) {
+		desc->omci_l3 = 0x01U;
+		desc->pon_gem_id = cpu_to_le16(0U);
+		desc->pon_tcont_qid = cpu_to_le16(0x0807U);
+	}
+
+	/* Never store fttr0 here: tx_reclaim treats tx_ndev priv as zx279132_port. */
+	eth->tx_skb[slot] = skb;
+	eth->tx_buf[slot] = NULL;
+	eth->tx_dma[slot] = dma_addr;
+	eth->tx_len[slot] = (u16)pkt_len;
+	eth->tx_ndev[slot] = NULL;
+	eth->tx_prod++;
+
+	dma_wmb();
+	idm_w(eth, IDM_CPU_TX_DOORBELL, 1U << 17);
+
+	if ((u16)(eth->tx_prod - eth->tx_cons) >= ZX_TX_MAX_INFLIGHT)
+		zx279132_stop_tx_queues(eth);
+
+	if (!hrtimer_active(&eth->tx_timer))
+		hrtimer_start(&eth->tx_timer, ns_to_ktime(ZX_TX_TIMER_NS),
+			      HRTIMER_MODE_REL);
+
+	spin_unlock_bh(&eth->tx_lock);
+	rcu_read_unlock();
+	return NETDEV_TX_OK;
+
+drop:
+	dev_kfree_skb_any(skb);
+	if (dropped)
+		*dropped = true;
+	return NETDEV_TX_OK;
+}
+EXPORT_SYMBOL_GPL(zx279132_eth_miniolt_xmit_skb);
+
 int zx279132_eth_miniolt_xmit(const void *frame, unsigned int len,
 			      u16 tpid, u16 tag)
 {
 	struct zx279132_eth *eth;
 	struct zx279132_idm_tx_desc *desc;
-	struct net_device *ndev = NULL;
-	struct zx279132_port *zp = NULL;
+	struct net_device *ndev;
+	struct zx279132_port *zp;
 	dma_addr_t dma_addr;
 	unsigned int total_len, pad_len;
 	const u8 *src = frame;
 	u8 *buf;
 	u16 inflight;
 	u32 slot;
-	int i;
 
 	if (!frame || len < ETH_HLEN || len > 2000U)
 		return -EINVAL;
@@ -4519,15 +4822,14 @@ int zx279132_eth_miniolt_xmit(const void *frame, unsigned int len,
 	if (!eth || !eth->has_chip201 || !rcu_access_pointer(eth->miniolt_ops))
 		return -ENODEV;
 
-	for (i = 0; i < eth->nr_ports; i++) {
-		if (eth->ports[i] && eth->ports[i]->miniolt_tpid) {
-			zp = eth->ports[i];
-			ndev = zp->ndev;
-			break;
-		}
-	}
+	zp = eth->miniolt_port;
+	ndev = zp ? zp->ndev : NULL;
 	if (!zp || !ndev)
 		return -ENODEV;
+
+	if ((u16)(READ_ONCE(eth->tx_prod) - READ_ONCE(eth->tx_cons)) >=
+	    ZX_TX_RECLAIM_THRESH)
+		zx279132_tx_reclaim(eth, 0);
 
 	total_len = len + VLAN_HLEN;
 	pad_len = max_t(unsigned int, total_len, ETH_ZLEN);
@@ -4580,11 +4882,12 @@ int zx279132_eth_miniolt_xmit(const void *frame, unsigned int len,
 		desc->pon_tcont_qid = cpu_to_le16(0x0807U);
 	}
 
+	/* Never attribute legacy mini-OLT ioctl frames to lan1 counters. */
 	eth->tx_skb[slot] = NULL;
 	eth->tx_buf[slot] = buf;
 	eth->tx_dma[slot] = dma_addr;
 	eth->tx_len[slot] = (u16)pad_len;
-	eth->tx_ndev[slot] = ndev;
+	eth->tx_ndev[slot] = NULL;
 	eth->tx_prod++;
 
 	dma_wmb();

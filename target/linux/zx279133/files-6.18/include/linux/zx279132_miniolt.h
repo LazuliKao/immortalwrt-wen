@@ -2,19 +2,41 @@
 #ifndef __ZX279132_MINIOLT_H
 #define __ZX279132_MINIOLT_H
 
+#include <linux/netdevice.h>
 #include <linux/types.h>
+
+struct napi_struct;
+struct sk_buff;
 
 struct zx279132_miniolt_ops {
 	/*
 	 * Called from RX NAPI context when a frame arrives on a mini-OLT
 	 * companion port with a non-miniolt_tpid private TPID (e.g. 0x0701
-	 * OMCI or 0x0702 FTTR data). Return true if consumed.
+	 * OMCI or 0x0702 FTTR data when the netdev path declines it).
+	 * Return true if consumed.
 	 */
 	bool (*rx_frame)(void *priv, const u8 *frame, unsigned int len,
 			 u16 tpid, u16 tag);
+
+	/*
+	 * Optional NAPI fastpath hooks for 0x0702 FTTR data frames.
+	 * When @want_rx_skb returns true, zx279132_eth builds an skb (zero-copy
+	 * via page_pool above copybreak, or napi_alloc_skb fallback) with the
+	 * 4-byte private tag already stripped and hands ownership to
+	 * @rx_data_skb (which must deliver or free @skb).
+	 */
+	bool (*want_rx_skb)(void *priv, u16 tpid);
+	void (*rx_data_skb)(void *priv, struct napi_struct *napi,
+			    struct sk_buff *skb, u16 tpid, u16 tag);
+
+	/*
+	 * Optional non-sleeping TX queue backpressure callback invoked under
+	 * eth->tx_lock when the shared IDM TX ring stops or wakes.
+	 */
+	void (*set_tx_queue)(void *priv, bool stop);
 };
 
-/* Exported entry points must be called from sleepable context. */
+/* Control/probe entry points must be called from sleepable context. */
 bool zx279132_eth_chip201_present(void);
 int zx279132_eth_chip201_read(u32 addr, u32 *val);
 int zx279132_eth_chip201_write(u32 addr, u32 val);
@@ -26,5 +48,19 @@ void zx279132_eth_miniolt_unregister(void *priv);
 bool zx279132_eth_miniolt_bound(void *priv);
 int zx279132_eth_miniolt_xmit(const void *frame, unsigned int len,
 			      u16 tpid, u16 tag);
+
+/*
+ * Lockless (RCU) softirq-safe SKB TX fastpath for mini-OLT data frames.
+ *
+ * Ownership contract:
+ *   - NETDEV_TX_BUSY: @skb was NOT modified and NOT freed; caller's queue is
+ *     stopped and qdisc will retry.
+ *   - NETDEV_TX_OK:   driver owns @skb (queued for DMA or freed on drop).
+ *                     When @dropped is non-NULL, *@dropped is set to true if
+ *                     @skb was dropped instead of queued.
+ */
+netdev_tx_t zx279132_eth_miniolt_xmit_skb(struct sk_buff *skb, u16 tpid,
+					  u16 tag, bool replace_outer_vlan,
+					  bool *dropped);
 
 #endif /* __ZX279132_MINIOLT_H */

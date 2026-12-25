@@ -56,6 +56,9 @@ struct dentry;
 #define ZX_RING_DESC_DEPTH	1024U
 #define ZX_TX_MAX_INFLIGHT	256U
 #define ZX_TX_WAKE_THRESH	192U
+#define ZX_TX_RECLAIM_THRESH	32U
+#define ZX_TX_RECLAIM_BATCH	32U
+#define ZX_RX_COPYBREAK		256U
 
 #define ZX_TX_TIMER_NS		(250U * NSEC_PER_USEC)
 
@@ -270,6 +273,7 @@ struct zx279132_eth {
 	void *miniolt_priv;
 
 	struct zx279132_port *ports[ZX_NR_PORTS];
+	struct zx279132_port *miniolt_port;
 	struct net_device *np_port_to_ndev[ZX_MAX_NP_PORTS];
 	int nr_ports;
 	struct net_device __rcu *wifi_devs[ZX_WIFI_MAX_SLOTS];
