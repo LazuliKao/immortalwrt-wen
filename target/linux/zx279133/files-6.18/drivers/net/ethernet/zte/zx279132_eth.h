@@ -266,6 +266,8 @@ struct zx279132_eth {
 
 	const struct zx279132_pon_np_ops __rcu *pon_ops;
 	void *pon_priv;
+	const struct zx279132_miniolt_ops __rcu *miniolt_ops;
+	void *miniolt_priv;
 
 	struct zx279132_port *ports[ZX_NR_PORTS];
 	struct net_device *np_port_to_ndev[ZX_MAX_NP_PORTS];

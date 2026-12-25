@@ -26,6 +26,7 @@
 #include <linux/slab.h>
 #include <linux/u64_stats_sync.h>
 #include <linux/unaligned.h>
+#include <linux/zx279132_miniolt.h>
 #include <linux/zx279132_pon_np.h>
 #include <net/page_pool/helpers.h>
 
@@ -3091,12 +3092,33 @@ static int zx279132_napi_poll(struct napi_struct *napi, int budget)
 					bool drop = false;
 
 					if (zp->miniolt_tpid) {
-						if (pkt_len < ETH_HLEN + 4U ||
-						    get_unaligned_be16(frame_va + 2 * ETH_ALEN) != zp->miniolt_tpid) {
+						if (pkt_len < ETH_HLEN + 4U) {
 							drop = true;
 						} else {
-							hdr_skip = 4U;
-							out_len = pkt_len - 4U;
+							u16 rx_tpid = get_unaligned_be16(frame_va + 2 * ETH_ALEN);
+
+							if (rx_tpid != zp->miniolt_tpid) {
+								const struct zx279132_miniolt_ops *molt_ops;
+								u16 rx_tag = get_unaligned_be16(frame_va + 2 * ETH_ALEN + 2);
+								bool handled = false;
+
+								molt_ops = rcu_dereference(eth->miniolt_ops);
+								if (molt_ops && molt_ops->rx_frame)
+									handled = molt_ops->rx_frame(READ_ONCE(eth->miniolt_priv),
+												     frame_va, pkt_len,
+												     rx_tpid, rx_tag);
+								if (handled) {
+									u64_stats_update_begin(&zp->syncp);
+									zp->rx_packets++;
+									zp->rx_bytes += pkt_len;
+									u64_stats_update_end(&zp->syncp);
+									goto skip_normal_rx;
+								}
+								drop = true;
+							} else {
+								hdr_skip = 4U;
+								out_len = pkt_len - 4U;
+							}
 						}
 					}
 
@@ -3137,6 +3159,7 @@ static int zx279132_napi_poll(struct napi_struct *napi, int budget)
 				}
 			}
 
+skip_normal_rx:
 			if (!is_jumbo && norm_page) {
 				if (frame_va) {
 					u32 sync_len = ALIGN(min_t(u32,
@@ -4076,17 +4099,19 @@ static void zx279132_eth_remove(struct platform_device *pdev)
 	struct zx279132_eth *eth = platform_get_drvdata(pdev);
 	u32 slot;
 
-	zx279132_woe_exit(eth);
-	zx279132_np_offload_exit(eth);
-
 	mutex_lock(&zx279132_eth_pon_lock);
-	if (zx279132_eth_singleton == eth)
-		zx279132_eth_singleton = NULL;
-	mutex_unlock(&zx279132_eth_pon_lock);
-
 	RCU_INIT_POINTER(eth->pon_ops, NULL);
+	RCU_INIT_POINTER(eth->miniolt_ops, NULL);
 	synchronize_rcu();
 	WRITE_ONCE(eth->pon_priv, NULL);
+	WRITE_ONCE(eth->miniolt_priv, NULL);
+	/* An unregister that finds no instance must observe completed callbacks. */
+	if (zx279132_eth_singleton == eth)
+		WRITE_ONCE(zx279132_eth_singleton, NULL);
+	mutex_unlock(&zx279132_eth_pon_lock);
+
+	zx279132_woe_exit(eth);
+	zx279132_np_offload_exit(eth);
 
 	idm_w(eth, IDM_INT_MASK, 0xffffffffU);
 	nppt_w(eth, NPPT_SIPC_CTRL, 2U);
@@ -4377,6 +4402,205 @@ u32 zx279132_eth_nppt_read(u32 off)
 	return eth ? nppt_r(eth, off) : 0;
 }
 EXPORT_SYMBOL_GPL(zx279132_eth_nppt_read);
+
+bool zx279132_eth_chip201_present(void)
+{
+	struct zx279132_eth *eth;
+
+	guard(mutex)(&zx279132_eth_pon_lock);
+	eth = zx279132_eth_singleton;
+	return eth && eth->has_chip201;
+}
+EXPORT_SYMBOL_GPL(zx279132_eth_chip201_present);
+
+int zx279132_eth_chip201_read(u32 addr, u32 *val)
+{
+	struct zx279132_eth *eth;
+
+	guard(mutex)(&zx279132_eth_pon_lock);
+	eth = zx279132_eth_singleton;
+	if (!eth || !eth->has_chip201 || !val)
+		return -ENODEV;
+	return zx279133_chip201_read(eth, addr, val);
+}
+EXPORT_SYMBOL_GPL(zx279132_eth_chip201_read);
+
+int zx279132_eth_chip201_write(u32 addr, u32 val)
+{
+	struct zx279132_eth *eth;
+
+	guard(mutex)(&zx279132_eth_pon_lock);
+	eth = zx279132_eth_singleton;
+	if (!eth || !eth->has_chip201)
+		return -ENODEV;
+	return zx279133_chip201_write(eth, addr, val);
+}
+EXPORT_SYMBOL_GPL(zx279132_eth_chip201_write);
+
+int zx279132_eth_chip201_modify(u32 addr, u32 set, u32 clr)
+{
+	struct zx279132_eth *eth;
+
+	guard(mutex)(&zx279132_eth_pon_lock);
+	eth = zx279132_eth_singleton;
+	if (!eth || !eth->has_chip201)
+		return -ENODEV;
+	return zx279133_chip201_modify(eth, addr, set, clr);
+}
+EXPORT_SYMBOL_GPL(zx279132_eth_chip201_modify);
+
+int zx279132_eth_miniolt_register(const struct zx279132_miniolt_ops *ops,
+				  void *priv)
+{
+	struct zx279132_eth *eth;
+
+	if (!ops || !ops->rx_frame || !priv)
+		return -EINVAL;
+
+	guard(mutex)(&zx279132_eth_pon_lock);
+	eth = zx279132_eth_singleton;
+	if (!eth || !eth->has_chip201)
+		return -ENODEV;
+	if (rcu_access_pointer(eth->miniolt_ops))
+		return -EBUSY;
+
+	WRITE_ONCE(eth->miniolt_priv, priv);
+	rcu_assign_pointer(eth->miniolt_ops, ops);
+	return 0;
+}
+EXPORT_SYMBOL_GPL(zx279132_eth_miniolt_register);
+
+void zx279132_eth_miniolt_unregister(void *priv)
+{
+	struct zx279132_eth *eth;
+
+	guard(mutex)(&zx279132_eth_pon_lock);
+	eth = zx279132_eth_singleton;
+	if (!eth || eth->miniolt_priv != priv)
+		return;
+
+	RCU_INIT_POINTER(eth->miniolt_ops, NULL);
+	synchronize_rcu();
+	WRITE_ONCE(eth->miniolt_priv, NULL);
+}
+EXPORT_SYMBOL_GPL(zx279132_eth_miniolt_unregister);
+
+bool zx279132_eth_miniolt_bound(void *priv)
+{
+	struct zx279132_eth *eth;
+
+	guard(mutex)(&zx279132_eth_pon_lock);
+	eth = zx279132_eth_singleton;
+	return eth && eth->miniolt_priv == priv &&
+	       rcu_access_pointer(eth->miniolt_ops);
+}
+EXPORT_SYMBOL_GPL(zx279132_eth_miniolt_bound);
+
+int zx279132_eth_miniolt_xmit(const void *frame, unsigned int len,
+			      u16 tpid, u16 tag)
+{
+	struct zx279132_eth *eth;
+	struct zx279132_idm_tx_desc *desc;
+	struct net_device *ndev = NULL;
+	struct zx279132_port *zp = NULL;
+	dma_addr_t dma_addr;
+	unsigned int total_len, pad_len;
+	const u8 *src = frame;
+	u8 *buf;
+	u16 inflight;
+	u32 slot;
+	int i;
+
+	if (!frame || len < ETH_HLEN || len > 2000U)
+		return -EINVAL;
+
+	guard(mutex)(&zx279132_eth_pon_lock);
+	eth = zx279132_eth_singleton;
+	if (!eth || !eth->has_chip201 || !rcu_access_pointer(eth->miniolt_ops))
+		return -ENODEV;
+
+	for (i = 0; i < eth->nr_ports; i++) {
+		if (eth->ports[i] && eth->ports[i]->miniolt_tpid) {
+			zp = eth->ports[i];
+			ndev = zp->ndev;
+			break;
+		}
+	}
+	if (!zp || !ndev)
+		return -ENODEV;
+
+	total_len = len + VLAN_HLEN;
+	pad_len = max_t(unsigned int, total_len, ETH_ZLEN);
+	if (unlikely(pad_len > 0x3fffU))
+		return -EMSGSIZE;
+
+	buf = kmalloc(pad_len, GFP_ATOMIC);
+	if (!buf)
+		return -ENOMEM;
+
+	memcpy(buf, src, 2 * ETH_ALEN);
+	put_unaligned_be16(tpid, buf + 2 * ETH_ALEN);
+	put_unaligned_be16(tag, buf + 2 * ETH_ALEN + 2);
+	memcpy(buf + 2 * ETH_ALEN + VLAN_HLEN, src + 2 * ETH_ALEN,
+	       len - 2 * ETH_ALEN);
+	if (pad_len > total_len)
+		memset(buf + total_len, 0, pad_len - total_len);
+
+	dma_addr = dma_map_single(eth->dev, buf, pad_len, DMA_TO_DEVICE);
+	if (dma_mapping_error(eth->dev, dma_addr) || upper_32_bits(dma_addr)) {
+		if (!dma_mapping_error(eth->dev, dma_addr))
+			dma_unmap_single(eth->dev, dma_addr, pad_len,
+					 DMA_TO_DEVICE);
+		kfree(buf);
+		return -EIO;
+	}
+
+	spin_lock_bh(&eth->tx_lock);
+	inflight = (u16)(eth->tx_prod - eth->tx_cons);
+	if (inflight >= ZX_TX_MAX_INFLIGHT) {
+		zx279132_stop_tx_queues(eth);
+		spin_unlock_bh(&eth->tx_lock);
+		dma_unmap_single(eth->dev, dma_addr, pad_len, DMA_TO_DEVICE);
+		kfree(buf);
+		return -EBUSY;
+	}
+
+	slot = eth->tx_prod & (ZX_RING_DESC_DEPTH - 1U);
+	desc = &eth->tx_rings_va[slot];
+	memset(desc, 0, sizeof(*desc));
+	desc->buf_pa = cpu_to_le32((u32)dma_addr);
+	desc->len_type = cpu_to_le16(((u16)pad_len & 0x3fffU) << 1);
+	desc->offset = 0;
+	desc->inport_flags = 0x0fU;
+	desc->outport_ctrl = 0x40U | (zp->np_port & 0x3fU);
+	if (tpid == 0x0701U) {
+		/* Match OEM cpu_net_miniolt_omci_tx + idm_omci_tx descriptor fields. */
+		desc->omci_l3 = 0x01U;
+		desc->pon_gem_id = cpu_to_le16(0U);
+		desc->pon_tcont_qid = cpu_to_le16(0x0807U);
+	}
+
+	eth->tx_skb[slot] = NULL;
+	eth->tx_buf[slot] = buf;
+	eth->tx_dma[slot] = dma_addr;
+	eth->tx_len[slot] = (u16)pad_len;
+	eth->tx_ndev[slot] = ndev;
+	eth->tx_prod++;
+
+	dma_wmb();
+	idm_w(eth, IDM_CPU_TX_DOORBELL, 1U << 17);
+
+	if ((u16)(eth->tx_prod - eth->tx_cons) >= ZX_TX_MAX_INFLIGHT)
+		zx279132_stop_tx_queues(eth);
+
+	if (!hrtimer_active(&eth->tx_timer))
+		hrtimer_start(&eth->tx_timer, ns_to_ktime(ZX_TX_TIMER_NS),
+			      HRTIMER_MODE_REL);
+
+	spin_unlock_bh(&eth->tx_lock);
+	return 0;
+}
+EXPORT_SYMBOL_GPL(zx279132_eth_miniolt_xmit);
 
 static const struct of_device_id zx279132_eth_of_match[] = {
 	{ .compatible = "zte,zx279132-eth" },
