@@ -302,6 +302,7 @@ int zx279132_eth_setup_tc(struct net_device *ndev, enum tc_setup_type type,
 			  void *type_data);
 void zx279132_np_offload_flush_all(struct zx279132_eth *eth);
 void zx279132_np_offload_flush_port(struct zx279132_eth *eth, u8 np_port);
+void zx279132_np_offload_flush_fttr(struct zx279132_eth *eth, u16 gem_id);
 int zx279132_woe_init(struct zx279132_eth *eth, struct platform_device *pdev);
 void zx279132_woe_exit(struct zx279132_eth *eth);
 

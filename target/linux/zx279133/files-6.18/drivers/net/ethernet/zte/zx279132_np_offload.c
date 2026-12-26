@@ -32,6 +32,7 @@
 #include <linux/tcp.h>
 #include <linux/udp.h>
 #include <linux/unaligned.h>
+#include <linux/zx279132_miniolt.h>
 #include <linux/zx279132_pon_np.h>
 #include <net/cfg80211.h>
 #include <net/flow_offload.h>
@@ -128,6 +129,18 @@
 #define ZX_FLOW_F_SNAT			BIT(6)
 #define ZX_FLOW_F_TX_PPPOE		BIT(7)
 
+#define ZX_NP_MAX_VLANS			2U
+#define ZX_NP_OUTER_NONE		0U
+#define ZX_NP_OUTER_VLAN		1U
+#define ZX_NP_OUTER_QINQ		2U
+#define ZX_NP_OUTER_FTTR		3U
+
+struct zx_np_vlan_tag {
+	__be16 proto;
+	u16 vid;
+	u8 pcp;
+};
+
 struct zx_np_mac_pair {
 	u32 refcnt;
 	u8 match_dmac[ETH_ALEN];
@@ -146,6 +159,8 @@ struct zx_np_flow_entry {
 	u8 mac_pair_id;
 	bool is_ipv6;
 	bool is_bridge;
+	bool in_is_fttr;
+	bool out_is_fttr;
 	bool out_is_wifi;
 	bool rx_vlan;
 	bool tx_vlan;
@@ -156,6 +171,8 @@ struct zx_np_flow_entry {
 	u8 out_port;
 	u8 tcont_idx;
 	u16 gem_id;
+	u16 rx_gem_id;
+	u16 tx_gem_id;
 	u16 rx_vid;
 	u16 tx_vid;
 	u8 tx_pcp;
@@ -250,8 +267,12 @@ struct zx279132_np_offload {
 	u64 retired_port_rx_bytes[ZX_MAX_NP_PORTS];
 	u64 retired_port_tx_pkts[ZX_MAX_NP_PORTS];
 	u64 retired_port_tx_bytes[ZX_MAX_NP_PORTS];
+	u64 retired_fttr_rx_bytes;
+	u64 retired_fttr_tx_bytes;
 	u64 snap_port_rx_bytes[ZX_MAX_NP_PORTS];
 	u64 snap_port_tx_bytes[ZX_MAX_NP_PORTS];
+	u64 snap_fttr_rx_bytes;
+	u64 snap_fttr_tx_bytes;
 };
 
 /* ---------- SE_SMMU0 ERAM & SE_STAT Accessors ---------- */
@@ -452,6 +473,7 @@ enum zx_ppu_lbl {
 	LBL_NONE = 0,
 	LBL_EXT_CPU_RX, /* Fixed absolute PC = ZX_PPU_PC_CPU_RX (0x002c) */
 	LBL_INPORT_OK,
+	LBL_CHK_FTTR,
 	LBL_NO_MINIOLT,
 	LBL_NO_VLAN,
 	LBL_NOT_PPPOE,
@@ -488,12 +510,17 @@ enum zx_ppu_lbl {
 	LBL_V6_L4_CSUM_WB,
 	LBL_V6_WRITE_L2,
 	LBL_EG_NO_MINIOLT,
+	LBL_EG_NO_OUTER,
+	LBL_EG_STORE_OUTER,
 	LBL_EG_NO_VLAN,
 	LBL_EG_TX_PPPOE,
 	LBL_EG_STORE_ETYPE,
 	LBL_EG_STORE_PPPOE,
 	LBL_EGRESS_SEL,
 	LBL_EG_LAN,
+	LBL_EG_LAN_CHECK_PAD,
+	LBL_EG_LAN_CMP_PAD,
+	LBL_EG_LAN_NO_PAD,
 	LBL_EG_WIFI,
 	LBL_EG_WIFI_LEN_OK,
 	LBL_EG_WIFI_IDM,
@@ -953,13 +980,14 @@ static int zx_np_build_fast_l3_ppu(struct zx279132_eth *eth,
 	 * Register allocation across ZX_PPU_PC_FAST_L3 (0x0040):
 	 *   SPR6: PKT base ptrs (ptr0=[7:0], ptr1=[23:16]), SPR7: L4 offset [9:0]
 	 *   SPR8: [7:0]=in_l2_len, [8]=rx_vlan, [9]=rx_pppoe, [10]=is_ipv6,
+	 *         [12:11]=rx_outer_mode (0=none, 1=0x8100, 2=0x88a8, 3=0x0702),
 	 *         [21:16]=in_port, [31:24]=sop_in
 	 *   SPR9: [15:0]=rx_pppoe_sid, [27:16]=rx_vid (reused after hit:
 	 *         [7:0]=sop_out, [15:8]=wifi_bss, [31:16]=wifi_txp_flags/tx_pppoe_sid)
 	 *   SPR10: [7:0]=ip_proto, [15:8]=L3_base, [23:16]=L4_base
 	 *   SPR11: [15:0]=l3_tot_len, [31:16]=pppoe_plen
 	 *   SPR12: dmac[0..3] (after hit: eg_smac[0..3])
-	 *   SPR13[31:16]: dmac[4..5] (after hit: eg_smac[4..5])
+	 *   SPR13: [31:16]=dmac[4..5] (after hit: eg_smac[4..5]), [11:0]=rx_outer_id
 	 *   SPR14: [15:0]=in_pkt_len
 	 *   SPR15: match_ports (sport[31:16] | dport[15:0])
 	 *   SPR16..19: match_sip4 / match_sip6[0..3]
@@ -1036,9 +1064,28 @@ static int zx_np_build_fast_l3_ppu(struct zx279132_eth *eth,
 	/* Reject multicast/broadcast DMAC (DMAC[0] bit 0 -> SPR12[24]) */
 	emit_br_imm(a, LBL_EXT_CPU_RX, 12, 24, 1, 1, false);
 
-	/* Check optional 4-byte Chip_201 mini-OLT tag (0x0703 0x0000) */
+	/*
+	 * Check optional 4-byte Chip_201 private tag:
+	 *   - 0x0703 0x0000: 2.5G companion LAN port (rx_outer_mode = 0)
+	 *   - 0x0702 <12-bit gem_id>: FTTR GPON data (rx_outer_mode = 3)
+	 * 0x0701 OMCI and non-zero upper 4 bits on 0x0702 punt to LBL_EXT_CPU_RX.
+	 */
 	emit_br_imm(a, LBL_NO_MINIOLT, 0, 8, 8, 0x07U, true);
-	emit_br_imm(a, LBL_NO_MINIOLT, 0, 0, 8, 0x03U, true);
+	emit_br_imm(a, LBL_CHK_FTTR, 0, 0, 8, 0x03U, true);
+	emit_imm(a, 8, 0, 18, 8);                  /* in_l2_len = 18 */
+	emit_add_imm(a, false, 6, 0, 6, 0, 4, 8);  /* ptr0 = sop_in + 4 */
+	emit_nop(a);
+	emit_load_pkt(a, 0, 0, 0x08U, 12, 2);      /* inner eth_type at sop_in + 16 */
+	emit_nop(a);
+	emit_jmp(a, LBL_NO_MINIOLT);
+
+	emit_lbl(a, LBL_CHK_FTTR);
+	emit_br_imm(a, LBL_NO_MINIOLT, 0, 0, 8, 0x02U, true);
+	emit_load_pkt(a, 1, 0, 0x08U, 14, 2);      /* 16-bit GEM tag at sop_in + 14 */
+	emit_nop(a);
+	emit_br_imm(a, LBL_EXT_CPU_RX, 1, 12, 4, 0, true); /* require tag[15:12] == 0 */
+	emit_imm(a, 8, 11, ZX_NP_OUTER_FTTR, 2);   /* rx_outer_mode = 3 (0x0702) */
+	emit_mov(a, 13, 0, 1, 0, 12);              /* SPR13[11:0] = rx_gem_id */
 	emit_imm(a, 8, 0, 18, 8);                  /* in_l2_len = 18 */
 	emit_add_imm(a, false, 6, 0, 6, 0, 4, 8);  /* ptr0 = sop_in + 4 */
 	emit_nop(a);
@@ -1275,18 +1322,22 @@ static int zx_np_build_fast_l3_ppu(struct zx279132_eth *eth,
 	/*
 	 * Precompute expected Row +0 w0 in SPR29 and expected Row +0 w1 in SPR28:
 	 *   w0: BIT(31)=1 | is_ipv6[30] | rx_vlan[29] | rx_pppoe[28] |
-	 *       ip_proto[23:16] | in_l2_len[15:8] | in_port[5:0]
-	 *   w1: rx_vid[27:16] | rx_pppoe_sid[15:0]
+	 *       rx_outer_mode[27:26] | is_udp[25] | rx_outer_id[11:4] in [23:16] |
+	 *       in_l2_len[15:8] | in_port[5:0]
+	 *   w1: rx_outer_id[3:0] in [31:28] | rx_vid[27:16] | rx_pppoe_sid[15:0]
 	 */
 	emit_zero32(a, 29);
 	emit_imm(a, 29, 31, 1, 1);
 	emit_mov(a, 29, 30, 8, 10, 1);  /* is_ipv6 -> BIT(30) */
 	emit_mov(a, 29, 29, 8, 8, 1);   /* rx_vlan -> BIT(29) */
 	emit_mov(a, 29, 28, 8, 9, 1);   /* rx_pppoe -> BIT(28) */
-	emit_mov(a, 29, 16, 10, 0, 8);  /* ip_proto */
-	emit_mov(a, 29, 8, 8, 0, 8);   /* in_l2_len */
-	emit_mov(a, 29, 0, 8, 16, 6);  /* in_port */
+	emit_mov(a, 29, 26, 8, 11, 2);  /* rx_outer_mode -> [27:26] */
+	emit_mov(a, 29, 25, 10, 0, 1);  /* is_udp (ip_proto[0]) -> BIT(25) */
+	emit_mov(a, 29, 16, 13, 4, 8);  /* rx_outer_id[11:4] -> [23:16] */
+	emit_mov(a, 29, 8, 8, 0, 8);    /* in_l2_len */
+	emit_mov(a, 29, 0, 8, 16, 6);   /* in_port */
 	emit_zero32(a, 28);
+	emit_mov(a, 28, 28, 13, 0, 4);  /* rx_outer_id[3:0] -> [31:28] */
 	emit_mov(a, 28, 16, 9, 16, 12); /* rx_vid */
 	emit_mov(a, 28, 0, 9, 0, 16);   /* rx_pppoe_sid */
 
@@ -1378,10 +1429,13 @@ static int zx_np_build_fast_l3_ppu(struct zx279132_eth *eth,
 	emit_mov(a, 29, 30, 8, 10, 1);  /* is_ipv6 -> BIT(30) */
 	emit_mov(a, 29, 29, 8, 8, 1);   /* rx_vlan -> BIT(29) */
 	emit_mov(a, 29, 28, 8, 9, 1);   /* rx_pppoe -> BIT(28) */
-	emit_mov(a, 29, 16, 10, 0, 8);
+	emit_mov(a, 29, 26, 8, 11, 2);  /* rx_outer_mode -> [27:26] */
+	emit_mov(a, 29, 25, 10, 0, 1);  /* is_udp -> BIT(25) */
+	emit_mov(a, 29, 16, 13, 4, 8);  /* rx_outer_id[11:4] -> [23:16] */
 	emit_mov(a, 29, 8, 8, 0, 8);
 	emit_mov(a, 29, 0, 8, 16, 6);
 	emit_zero32(a, 28);
+	emit_mov(a, 28, 28, 13, 0, 4);  /* rx_outer_id[3:0] -> [31:28] */
 	emit_mov(a, 28, 16, 9, 16, 12);
 	emit_mov(a, 28, 0, 9, 0, 16);
 
@@ -1583,6 +1637,22 @@ static int zx_np_build_fast_l3_ppu(struct zx279132_eth *eth,
 	emit_add_imm(a, false, 6, 0, 6, 0, 4U, 8);
 	emit_lbl(a, LBL_EG_NO_MINIOLT);
 
+	/*
+	 * Optional 4-byte outer tag (tx_outer_mode in SPR34[7:6]):
+	 *   1 = 0x8100, 2 = 0x88a8, 3 = 0x0702 (FTTR GEM in SPR34[31:16])
+	 */
+	emit_br_imm(a, LBL_EG_NO_OUTER, 34, 6, 2, ZX_NP_OUTER_NONE, false);
+	emit_imm(a, 30, 16, 0x8100U, 16);
+	emit_br_imm(a, LBL_EG_STORE_OUTER, 34, 6, 2, ZX_NP_OUTER_VLAN, false);
+	emit_imm(a, 30, 16, 0x88a8U, 16);
+	emit_br_imm(a, LBL_EG_STORE_OUTER, 34, 6, 2, ZX_NP_OUTER_QINQ, false);
+	emit_imm(a, 30, 16, 0x0702U, 16);
+	emit_lbl(a, LBL_EG_STORE_OUTER);
+	emit_mov(a, 30, 0, 34, 16, 16);
+	emit_store_pkt(a, 30, 0, 0, 0, 4);
+	emit_add_imm(a, false, 6, 0, 6, 0, 4U, 8);
+	emit_lbl(a, LBL_EG_NO_OUTER);
+
 	/* Optional 4-byte 802.1Q VLAN tag (0x8100 | tx_tci) */
 	emit_br_imm(a, LBL_EG_NO_VLAN, 27, 2, 1, 0, false);
 	emit_imm(a, 30, 16, 0x8100U, 16);
@@ -1674,6 +1744,33 @@ static int zx_np_build_fast_l3_ppu(struct zx279132_eth *eth,
 
 	/* LAN Egress: SOPC mode 0 pads < 60B and adds 4B FCS automatically */
 	emit_lbl(a, LBL_EG_LAN);
+	/*
+	 * Chip_201 strips the 4B 0x0703/0x0702 tag before forwarding onto
+	 * 2.5G LAN or GPON, and ONUs may strip an inner 802.1Q tag. Pad short
+	 * frames to 64B (or 68B with inner VLAN) so stripping never leaves a
+	 * < 60B Ethernet runt frame.
+	 */
+	emit_br_imm(a, LBL_EG_LAN_CHECK_PAD, 27, 0, 1, 1U, false);
+	emit_br_imm(a, LBL_EG_LAN_NO_PAD, 34, 6, 2, ZX_NP_OUTER_FTTR, true);
+	emit_lbl(a, LBL_EG_LAN_CHECK_PAD);
+	emit_zero32(a, 12);
+	emit_imm(a, 12, 0, 64U, 16);
+	emit_br_imm(a, LBL_EG_LAN_CMP_PAD, 27, 2, 1, 0U, false);
+	emit_imm(a, 12, 0, 68U, 16);
+	emit_lbl(a, LBL_EG_LAN_CMP_PAD);
+	emit_add(a, true, 0, 0, 29, 0, 12, 0, 32);
+	emit_br_imm(a, LBL_EG_LAN_NO_PAD, 0, 31, 1, 0U, false);
+	emit_add(a, false, 6, 0, 10, 8, 11, 0, 8); /* ptr0 = L3_base + l3_tot_len */
+	emit_zero32(a, 0);
+	emit_nop(a);
+	emit_store_pkt(a, 0, 0, 0, 0, 4);
+	emit_store_pkt(a, 0, 0, 0, 4, 4);
+	emit_store_pkt(a, 0, 0, 0, 8, 4);
+	emit_store_pkt(a, 0, 0, 0, 12, 4);
+	emit_store_pkt(a, 0, 0, 0, 16, 4);
+	emit_mov(a, 29, 0, 12, 0, 16);
+	emit_lbl(a, LBL_EG_LAN_NO_PAD);
+
 	emit_mov(a, 5, 18, 29, 0, 14);   /* pkt_len without FCS */
 	/* KEY[0x48..0x50] BMU/VLAN meta exactly like vendor LAN egress */
 	emit_mov(a, 30, 0, 19, 16, 12);  /* KEY[0x48][11:0]  <= KEY[0x68][27:16] */
@@ -1927,18 +2024,32 @@ static void zx_np_account_port_stats(struct zx279132_eth *eth,
 	if (!eth || (!delta_pkts && !delta_bytes))
 		return;
 
+	if (entry->in_is_fttr || entry->out_is_fttr) {
+		const struct zx279132_miniolt_ops *ops;
+
+		rcu_read_lock();
+		ops = rcu_dereference(eth->miniolt_ops);
+		if (ops && ops->account_hw_stats)
+			ops->account_hw_stats(READ_ONCE(eth->miniolt_priv),
+					      entry->in_is_fttr ? entry->rx_gem_id : 0U,
+					      entry->out_is_fttr ? entry->tx_gem_id : 0U,
+					      delta_pkts, delta_bytes);
+		rcu_read_unlock();
+	}
+
 	for (i = 0; i < eth->nr_ports; i++) {
 		struct zx279132_port *zp = eth->ports[i];
 
 		if (!zp)
 			continue;
 
-		if (entry->in_port != 0 && zp->np_port == entry->in_port) {
+		if (!entry->in_is_fttr && entry->in_port != 0 &&
+		    zp->np_port == entry->in_port) {
 			atomic64_add(delta_pkts, &zp->hw_rx_packets);
 			atomic64_add(delta_bytes, &zp->hw_rx_bytes);
 		}
-		if (!entry->out_is_wifi && entry->out_port != 0 &&
-		    zp->np_port == entry->out_port) {
+		if (!entry->out_is_fttr && !entry->out_is_wifi &&
+		    entry->out_port != 0 && zp->np_port == entry->out_port) {
 			atomic64_add(delta_pkts, &zp->hw_tx_packets);
 			atomic64_add(delta_bytes, &zp->hw_tx_bytes);
 		}
@@ -1977,11 +2088,15 @@ static void zx_np_flow_remove_locked(struct zx279132_np_offload *offload,
 		offload->retired_pkts_lan += final_pkts;
 		offload->retired_bytes_lan += final_bytes;
 	}
-	if (entry->in_port < ZX_MAX_NP_PORTS) {
+	if (entry->in_is_fttr) {
+		offload->retired_fttr_rx_bytes += final_bytes;
+	} else if (entry->in_port < ZX_MAX_NP_PORTS) {
 		offload->retired_port_rx_pkts[entry->in_port] += final_pkts;
 		offload->retired_port_rx_bytes[entry->in_port] += final_bytes;
 	}
-	if (entry->out_port < ZX_MAX_NP_PORTS) {
+	if (entry->out_is_fttr) {
+		offload->retired_fttr_tx_bytes += final_bytes;
+	} else if (entry->out_port < ZX_MAX_NP_PORTS) {
 		offload->retired_port_tx_pkts[entry->out_port] += final_pkts;
 		offload->retired_port_tx_bytes[entry->out_port] += final_bytes;
 	}
@@ -2150,9 +2265,11 @@ static void zx_np_flush_all_locked(struct zx279132_np_offload *offload)
 }
 
 static int zx_np_map_port(struct zx279132_eth *eth, const struct net_device *dev,
-			  u8 *port_out, bool *is_pon, u16 *miniolt_tpid_out)
+			  u8 *port_out, bool *is_pon, bool *is_fttr,
+			  u16 *miniolt_tpid_out)
 {
 	const struct zx279132_pon_np_ops *ops;
+	const struct zx279132_miniolt_ops *molt_ops;
 	int i;
 
 	if (!dev)
@@ -2167,6 +2284,8 @@ static int zx_np_map_port(struct zx279132_eth *eth, const struct net_device *dev
 			*port_out = eth->ports[i]->np_port;
 			if (is_pon)
 				*is_pon = false;
+			if (is_fttr)
+				*is_fttr = false;
 			if (miniolt_tpid_out)
 				*miniolt_tpid_out = tpid;
 			return 0;
@@ -2181,6 +2300,25 @@ static int zx_np_map_port(struct zx279132_eth *eth, const struct net_device *dev
 		*port_out = 0;
 		if (is_pon)
 			*is_pon = true;
+		if (is_fttr)
+			*is_fttr = false;
+		if (miniolt_tpid_out)
+			*miniolt_tpid_out = 0;
+		return 0;
+	}
+
+	molt_ops = rcu_dereference(eth->miniolt_ops);
+	if (eth->has_chip201 && eth->miniolt_port && molt_ops &&
+	    molt_ops->is_fttr_netdev &&
+	    molt_ops->is_fttr_netdev(READ_ONCE(eth->miniolt_priv), dev)) {
+		u8 np_port = eth->miniolt_port->np_port;
+
+		rcu_read_unlock();
+		*port_out = np_port;
+		if (is_pon)
+			*is_pon = false;
+		if (is_fttr)
+			*is_fttr = true;
 		if (miniolt_tpid_out)
 			*miniolt_tpid_out = 0;
 		return 0;
@@ -2188,6 +2326,24 @@ static int zx_np_map_port(struct zx279132_eth *eth, const struct net_device *dev
 	rcu_read_unlock();
 
 	return -EOPNOTSUPP;
+}
+
+static bool zx_np_fttr_gem_admitted(struct zx279132_eth *eth, u16 gem_id)
+{
+	const struct zx279132_miniolt_ops *ops;
+	bool ok = false;
+
+	if (!gem_id || gem_id > VLAN_VID_MASK)
+		return false;
+
+	rcu_read_lock();
+	ops = rcu_dereference(eth->miniolt_ops);
+	if (eth->has_chip201 && eth->miniolt_port && ops &&
+	    ops->lookup_offload_gem)
+		ok = ops->lookup_offload_gem(READ_ONCE(eth->miniolt_priv),
+					     gem_id);
+	rcu_read_unlock();
+	return ok;
 }
 
 static bool zx_np_is_wifi_netdev(const struct net_device *dev, u8 *band)
@@ -2317,23 +2473,38 @@ static bool zx_np_ipv6_full_mask(const struct in6_addr *a)
 		a->s6_addr32[2] & a->s6_addr32[3]) == htonl(0xffffffffU);
 }
 
-static void zx_np_resolve_rx_dmac(const struct net_device *indev, bool rx_vlan,
-				  u16 rx_vid, u8 mac_out[ETH_ALEN])
+static struct net_device *zx_np_find_vlan_leaf_rcu(struct net_device *root,
+						  const struct zx_np_vlan_tag *vlans,
+						  u8 vlan_cnt)
 {
-	struct net_device *target = (struct net_device *)indev;
-	struct net_device *vdev, *master;
+	struct net_device *target = root;
+	u8 i;
+
+	for (i = 0; target && i < vlan_cnt; i++) {
+		struct net_device *vdev =
+			__vlan_find_dev_deep_rcu(target, vlans[i].proto,
+						 vlans[i].vid);
+
+		if (!vdev)
+			break;
+		target = vdev;
+	}
+	return target;
+}
+
+static void zx_np_resolve_rx_dmac(const struct net_device *indev,
+				  const struct zx_np_vlan_tag *vlans,
+				  u8 vlan_cnt, u8 mac_out[ETH_ALEN])
+{
+	struct net_device *target, *master;
 
 	eth_zero_addr(mac_out);
 	if (!indev)
 		return;
 
 	rcu_read_lock();
-	if (rx_vlan) {
-		vdev = __vlan_find_dev_deep_rcu((struct net_device *)indev,
-						htons(ETH_P_8021Q), rx_vid);
-		if (vdev)
-			target = vdev;
-	}
+	target = zx_np_find_vlan_leaf_rcu((struct net_device *)indev, vlans,
+					 vlan_cnt);
 	if (netif_is_bridge_port(target)) {
 		master = netdev_master_upper_dev_get_rcu(target);
 		if (master) {
@@ -2374,15 +2545,21 @@ static int zx_np_flow_replace(struct zx279132_np_offload *offload,
 	bool has_eth_match = false;
 	bool has_dmac_mangle = false, has_smac_mangle = false;
 	bool is_ipv6 = false;
+	struct zx_np_vlan_tag in_vlans[ZX_NP_MAX_VLANS] = { };
+	struct zx_np_vlan_tag out_vlans[ZX_NP_MAX_VLANS] = { };
+	u8 in_vlan_cnt = 0, out_vlan_cnt = 0;
 	bool rx_vlan = false, tx_vlan = false;
 	u16 rx_vid = 0, tx_vid = 0;
 	u8 tx_pcp = 0;
+	u8 rx_outer_mode = ZX_NP_OUTER_NONE, tx_outer_mode = ZX_NP_OUTER_NONE;
+	u16 rx_outer_id = 0, tx_outer_tci = 0;
 	u32 act_prio = 0;
 	bool rx_pppoe = false, tx_pppoe = false;
 	u16 rx_pppoe_sid = 0, tx_pppoe_sid = 0;
 	u8 in_port = 0, out_port = 0;
-	bool in_is_pon = false, out_is_pon = false, out_is_wifi = false;
-	bool out_is_wifi_idm = false;
+	bool in_is_pon = false, out_is_pon = false;
+	bool in_is_fttr = false, out_is_fttr = false;
+	bool out_is_wifi = false, out_is_wifi_idm = false;
 	u8 tcont_idx = 0;
 	u16 gem_id = 0, eg_qid = 0;
 	u32 wifi_txd1 = 0, wifi_txp_flags = 0, wifi_txp_dw9 = 0;
@@ -2479,7 +2656,8 @@ static int zx_np_flow_replace(struct zx279132_np_offload *offload,
 	if (!indev)
 		return -EOPNOTSUPP;
 
-	ret = zx_np_map_port(eth, indev, &in_port, &in_is_pon, &in_miniolt_tpid);
+	ret = zx_np_map_port(eth, indev, &in_port, &in_is_pon, &in_is_fttr,
+			     &in_miniolt_tpid);
 	if (ret)
 		goto out_put_in;
 
@@ -2524,20 +2702,28 @@ static int zx_np_flow_replace(struct zx279132_np_offload *offload,
 		} else if (tuple->encap[i].proto == htons(ETH_P_8021Q)) {
 			if (tuple->in_vlan_ingress & BIT(i))
 				continue;
-			if (rx_vlan) {
+			if (in_vlan_cnt >= ZX_NP_MAX_VLANS) {
 				ret = -EOPNOTSUPP;
 				goto out_put_in;
 			}
-			rx_vlan = true;
-			rx_vid = tuple->encap[i].id & VLAN_VID_MASK;
+			in_vlans[in_vlan_cnt].proto = tuple->encap[i].proto;
+			in_vlans[in_vlan_cnt].vid =
+				tuple->encap[i].id & VLAN_VID_MASK;
+			in_vlans[in_vlan_cnt].pcp = 0;
+			in_vlan_cnt++;
 		} else {
 			ret = -EOPNOTSUPP;
 			goto out_put_in;
 		}
 	}
 
-	tx_vlan = rx_vlan;
-	tx_vid = rx_vid;
+	if (!in_is_fttr && in_vlan_cnt > 1U) {
+		ret = -EOPNOTSUPP;
+		goto out_put_in;
+	}
+
+	memcpy(out_vlans, in_vlans, sizeof(in_vlans));
+	out_vlan_cnt = in_vlan_cnt;
 
 	flow_action_for_each(i, act, &rule->action) {
 		switch (act->id) {
@@ -2598,22 +2784,35 @@ static int zx_np_flow_replace(struct zx279132_np_offload *offload,
 			break;
 		}
 		case FLOW_ACTION_VLAN_POP:
-			if (!tx_vlan) {
+			if (!out_vlan_cnt) {
 				ret = -EOPNOTSUPP;
 				goto out_put_in;
 			}
-			tx_vlan = false;
-			tx_vid = 0;
-			tx_pcp = 0;
+			if (out_vlan_cnt > 1U)
+				out_vlans[0] = out_vlans[1];
+			out_vlan_cnt--;
+			memset(&out_vlans[out_vlan_cnt], 0,
+			       sizeof(out_vlans[0]));
 			break;
 		case FLOW_ACTION_VLAN_PUSH:
-			if (tx_vlan || act->vlan.proto != htons(ETH_P_8021Q)) {
+			if (out_vlan_cnt >= ZX_NP_MAX_VLANS ||
+			    act->vlan.proto != htons(ETH_P_8021Q)) {
 				ret = -EOPNOTSUPP;
 				goto out_put_in;
 			}
-			tx_vlan = true;
-			tx_vid = act->vlan.vid & VLAN_VID_MASK;
-			tx_pcp = act->vlan.prio & 0x7U;
+			/*
+			 * nf_flow_rule_route_common() emits VLAN_POP for all
+			 * ingress tags, then emits VLAN_PUSH in
+			 * other_tuple->encap[] order (index 0 = outer, 1 =
+			 * inner), matching flow_offload_route_init() and
+			 * nft_dev_fill_bridge_path(). Append to preserve
+			 * [outer, inner] order.
+			 */
+			out_vlans[out_vlan_cnt].proto = act->vlan.proto;
+			out_vlans[out_vlan_cnt].vid =
+				act->vlan.vid & VLAN_VID_MASK;
+			out_vlans[out_vlan_cnt].pcp = act->vlan.prio & 0x7U;
+			out_vlan_cnt++;
 			break;
 		case FLOW_ACTION_PPPOE_PUSH:
 			if (rx_pppoe || tx_pppoe) {
@@ -2644,11 +2843,11 @@ static int zx_np_flow_replace(struct zx279132_np_offload *offload,
 		goto out_put_in;
 	}
 
-	ret = zx_np_map_port(eth, outdev, &out_port, &out_is_pon,
+	ret = zx_np_map_port(eth, outdev, &out_port, &out_is_pon, &out_is_fttr,
 			     &out_miniolt_tpid);
 	if (ret) {
 		if (!zx279132_woe_available()) {
-			if (tx_vlan || tx_pppoe ||
+			if (out_vlan_cnt || tx_pppoe ||
 			    !zx_np_is_wifi_netdev(outdev, NULL)) {
 				ret = -EOPNOTSUPP;
 				goto out_put_in;
@@ -2665,6 +2864,59 @@ static int zx_np_flow_replace(struct zx279132_np_offload *offload,
 				goto out_put_in;
 			out_is_wifi = true;
 		}
+	}
+
+	/*
+	 * Decode outer 0x0702 FTTR GEM tag and optional inner 802.1Q tag.
+	 * Non-FTTR ports remain single-VLAN in v1; same-port FTTR hairpin and
+	 * egress PPPoE on FTTR are rejected until hardware-verified.
+	 */
+	if (in_is_fttr) {
+		if (!in_vlan_cnt || in_vlans[0].proto != htons(ETH_P_8021Q) ||
+		    !zx_np_fttr_gem_admitted(eth, in_vlans[0].vid)) {
+			ret = -EOPNOTSUPP;
+			goto out_put_in;
+		}
+		rx_outer_mode = ZX_NP_OUTER_FTTR;
+		rx_outer_id = in_vlans[0].vid;
+		if (in_vlan_cnt > 1U) {
+			rx_vlan = true;
+			rx_vid = in_vlans[1].vid;
+		}
+	} else if (in_vlan_cnt == 1U) {
+		rx_vlan = true;
+		rx_vid = in_vlans[0].vid;
+	}
+
+	if (out_is_fttr) {
+		if (!out_vlan_cnt || tx_pppoe ||
+		    out_vlans[0].proto != htons(ETH_P_8021Q) ||
+		    !zx_np_fttr_gem_admitted(eth, out_vlans[0].vid)) {
+			ret = -EOPNOTSUPP;
+			goto out_put_in;
+		}
+		tx_outer_mode = ZX_NP_OUTER_FTTR;
+		tx_outer_tci = out_vlans[0].vid;
+		if (out_vlan_cnt > 1U) {
+			tx_vlan = true;
+			tx_vid = out_vlans[1].vid;
+			tx_pcp = out_vlans[1].pcp;
+		}
+	} else {
+		if (out_vlan_cnt > 1U) {
+			ret = -EOPNOTSUPP;
+			goto out_put_in;
+		}
+		if (out_vlan_cnt == 1U) {
+			tx_vlan = true;
+			tx_vid = out_vlans[0].vid;
+			tx_pcp = out_vlans[0].pcp;
+		}
+	}
+
+	if (in_port == out_port && (in_is_fttr || out_is_fttr)) {
+		ret = -EOPNOTSUPP;
+		goto out_put_in;
 	}
 
 	if (!is_ipv6) {
@@ -2700,7 +2952,7 @@ static int zx_np_flow_replace(struct zx279132_np_offload *offload,
 		if (!has_eth_match)
 			ether_addr_copy(match_dmac, eth_buf + 0);
 	} else if (!has_eth_match) {
-		zx_np_resolve_rx_dmac(indev, rx_vlan, rx_vid, match_dmac);
+		zx_np_resolve_rx_dmac(indev, in_vlans, in_vlan_cnt, match_dmac);
 	}
 	if (is_zero_ether_addr(match_dmac)) {
 		ret = -EOPNOTSUPP;
@@ -2729,15 +2981,27 @@ static int zx_np_flow_replace(struct zx279132_np_offload *offload,
 		eg_qid = (u16)(act_prio & 0x7U);
 	}
 
-	in_l2_len = ETH_HLEN + (in_miniolt_tpid ? 4U : 0U) +
+	in_l2_len = ETH_HLEN +
+		    ((in_miniolt_tpid || rx_outer_mode != ZX_NP_OUTER_NONE) ? 4U : 0U) +
 		    (rx_vlan ? VLAN_HLEN : 0) +
 		    (rx_pppoe ? PPPOE_SES_HLEN : 0);
 
-	eg_l2_len = ETH_HLEN + (out_miniolt_tpid ? 4U : 0U) +
+	eg_l2_len = ETH_HLEN +
+		    ((out_miniolt_tpid || tx_outer_mode != ZX_NP_OUTER_NONE) ? 4U : 0U) +
 		    (tx_vlan ? VLAN_HLEN : 0) +
 		    (tx_pppoe ? PPPOE_SES_HLEN : 0);
 
-	dev_mtu = READ_ONCE(outdev->mtu);
+	if (out_is_fttr) {
+		struct net_device *leaf;
+
+		rcu_read_lock();
+		leaf = zx_np_find_vlan_leaf_rcu(outdev, out_vlans,
+						out_vlan_cnt);
+		dev_mtu = READ_ONCE(leaf->mtu);
+		rcu_read_unlock();
+	} else {
+		dev_mtu = READ_ONCE(outdev->mtu);
+	}
 	l3_mtu = (tx_pppoe && dev_mtu > 8U) ? (dev_mtu - 8U) : dev_mtu;
 	tuple_mtu = tuple->mtu ? (u32)tuple->mtu : ZX_NP_FLOW_L3_MTU_MAX;
 	flow_mtu = clamp_t(u32, min(l3_mtu, tuple_mtu), 576U,
@@ -2809,10 +3073,13 @@ static int zx_np_flow_replace(struct zx279132_np_offload *offload,
 		  (is_ipv6 ? BIT(30) : 0U) |
 		  (rx_vlan ? BIT(29) : 0U) |
 		  (rx_pppoe ? BIT(28) : 0U) |
-		  ((u32)basic.key->ip_proto << 16) |
+		  (((u32)rx_outer_mode & 0x3U) << 26) |
+		  ((basic.key->ip_proto & 0x1U) ? BIT(25) : 0U) |
+		  (((u32)(rx_outer_id >> 4) & 0xffU) << 16) |
 		  ((u32)in_l2_len << 8) |
 		  (in_port & 0x3fU);
-	row0[1] = ((u32)(rx_vlan ? rx_vid : 0U) << 16) |
+	row0[1] = (((u32)rx_outer_id & 0xfU) << 28) |
+		  ((u32)(rx_vlan ? rx_vid : 0U) << 16) |
 		  (u32)(rx_pppoe ? rx_pppoe_sid : 0U);
 	row0[2] = ((u32)flow_mtu << 16) |
 		  ((u32)eg_l2_len << 8) |
@@ -2853,8 +3120,10 @@ static int zx_np_flow_replace(struct zx279132_np_offload *offload,
 		  (tx_vlan ? (((u32)(tx_pcp & 0x7U) << 13) |
 			      (tx_vid & VLAN_VID_MASK)) : 0U);
 	row3[2] = ((u32)(out_is_wifi ? (wifi_txp_flags & 0xffffU) :
-			 (tx_pppoe ? tx_pppoe_sid : 0U)) << 16) |
+			 (tx_outer_mode != ZX_NP_OUTER_NONE ? tx_outer_tci :
+			  (tx_pppoe ? tx_pppoe_sid : 0U))) << 16) |
 		  ((u32)(out_is_wifi ? (wifi_txp_dw9 & 0xffU) : 0U) << 8) |
+		  (((u32)tx_outer_mode & 0x3U) << 6) |
 		  (mac_pair_id & 0x3fU);
 
 	{
@@ -2880,6 +3149,8 @@ static int zx_np_flow_replace(struct zx279132_np_offload *offload,
 	entry->mac_pair_id = mac_pair_id;
 	entry->is_ipv6 = is_ipv6;
 	entry->is_bridge = ctx->is_bridge;
+	entry->in_is_fttr = in_is_fttr;
+	entry->out_is_fttr = out_is_fttr;
 	entry->out_is_wifi = out_is_wifi;
 	entry->rx_vlan = rx_vlan;
 	entry->tx_vlan = tx_vlan;
@@ -2890,6 +3161,8 @@ static int zx_np_flow_replace(struct zx279132_np_offload *offload,
 	entry->out_port = out_port;
 	entry->tcont_idx = out_is_pon ? tcont_idx : 0;
 	entry->gem_id = out_is_pon ? gem_id : 0;
+	entry->rx_gem_id = in_is_fttr ? rx_outer_id : 0;
+	entry->tx_gem_id = out_is_fttr ? tx_outer_tci : 0;
 	entry->rx_vid = rx_vid;
 	entry->tx_vid = tx_vid;
 	entry->tx_pcp = tx_pcp;
@@ -3128,7 +3401,7 @@ int zx279132_eth_setup_tc(struct net_device *ndev, enum tc_setup_type type,
 	if (!offload || !offload->hw_ready || type != TC_SETUP_FT)
 		return -EOPNOTSUPP;
 
-	if (zx_np_map_port(eth, ndev, &dummy_port, NULL, NULL))
+	if (zx_np_map_port(eth, ndev, &dummy_port, NULL, NULL, NULL))
 		return -EOPNOTSUPP;
 
 	return zx_np_setup_ft_block(offload, type_data, NULL, NULL, NULL, NULL);
@@ -3146,7 +3419,7 @@ static int zx_np_indr_setup_cb(struct net_device *ndev, struct Qdisc *sch,
 		return -EOPNOTSUPP;
 
 	/* Direct NP ports bind via zx279132_eth_setup_tc() */
-	if (!zx_np_map_port(offload->eth, ndev, &dummy_port, NULL, NULL))
+	if (!zx_np_map_port(offload->eth, ndev, &dummy_port, NULL, NULL, NULL))
 		return -EOPNOTSUPP;
 
 	return zx_np_setup_ft_block(offload, type_data, ndev, sch, data,
@@ -3181,23 +3454,70 @@ void zx279132_np_offload_flush_port(struct zx279132_eth *eth, u8 np_port)
 	mutex_unlock(&offload->lock);
 }
 
+void zx279132_np_offload_flush_fttr(struct zx279132_eth *eth, u16 gem_id)
+{
+	struct zx279132_np_offload *offload = eth ? eth->offload : NULL;
+	struct zx_np_flow_entry *entry, *tmp;
+
+	if (!offload)
+		return;
+
+	mutex_lock(&offload->lock);
+	list_for_each_entry_safe(entry, tmp, &offload->flow_list, list) {
+		if (!entry->in_is_fttr && !entry->out_is_fttr)
+			continue;
+		if (gem_id == ZX279132_MINIOLT_FLUSH_ALL ||
+		    (entry->in_is_fttr && entry->rx_gem_id == gem_id) ||
+		    (entry->out_is_fttr && entry->tx_gem_id == gem_id))
+			zx_np_flow_remove_locked(offload, entry);
+	}
+	mutex_unlock(&offload->lock);
+}
+
 struct dentry *zx279132_np_offload_get_dbg_dir(struct zx279132_eth *eth)
 {
 	return (eth && eth->offload) ? eth->offload->dbg_dir : NULL;
 }
 
+static bool zx_np_is_fttr_vlan_dev(struct zx279132_eth *eth,
+				   const struct net_device *dev, u16 *gem_out)
+{
+	const struct net_device *cur = dev;
+	const struct net_device *real;
+	bool is_fttr = false;
+	u8 port;
+
+	if (!cur || !is_vlan_dev(cur))
+		return false;
+
+	/* Walk nested VLANs (e.g. fttr1.100 -> fttr1 -> fttr0). */
+	while (is_vlan_dev(cur)) {
+		real = vlan_dev_real_dev(cur);
+		if (!zx_np_map_port(eth, real, &port, NULL, &is_fttr, NULL) &&
+		    is_fttr) {
+			if (gem_out)
+				*gem_out = vlan_dev_vlan_id(cur) &
+					   VLAN_VID_MASK;
+			return true;
+		}
+		cur = real;
+	}
+	return false;
+}
+
 static bool zx_np_is_tracked_netdev(struct zx279132_eth *eth,
 				    const struct net_device *dev)
 {
+	bool is_fttr = false;
 	u8 port;
 
 	if (!dev)
 		return false;
-	if (!zx_np_map_port(eth, dev, &port, NULL, NULL))
-		return true;
+	if (!zx_np_map_port(eth, dev, &port, NULL, &is_fttr, NULL))
+		return !is_fttr;
 	if (is_vlan_dev(dev))
 		return !zx_np_map_port(eth, vlan_dev_real_dev(dev), &port, NULL,
-				       NULL);
+				       &is_fttr, NULL) && !is_fttr;
 	if (netif_is_bridge_master(dev))
 		return true;
 	return false;
@@ -3210,6 +3530,9 @@ static int zx_np_netdev_event(struct notifier_block *nb, unsigned long event,
 		container_of(nb, struct zx279132_np_offload, netdev_nb);
 	struct net_device *ndev = netdev_notifier_info_to_dev(ptr);
 	struct zx279132_eth *eth = offload->eth;
+	bool is_fttr = false;
+	u16 fttr_gem = 0;
+	u8 port;
 
 	switch (event) {
 	case NETDEV_DOWN:
@@ -3217,7 +3540,13 @@ static int zx_np_netdev_event(struct notifier_block *nb, unsigned long event,
 	case NETDEV_CHANGEADDR:
 	case NETDEV_CHANGEMTU:
 	case NETDEV_CHANGEUPPER:
-		if (zx_np_is_tracked_netdev(eth, ndev)) {
+		if (!zx_np_map_port(eth, ndev, &port, NULL, &is_fttr, NULL) &&
+		    is_fttr) {
+			zx279132_np_offload_flush_fttr(eth,
+						       ZX279132_MINIOLT_FLUSH_ALL);
+		} else if (zx_np_is_fttr_vlan_dev(eth, ndev, &fttr_gem)) {
+			zx279132_np_offload_flush_fttr(eth, fttr_gem);
+		} else if (zx_np_is_tracked_netdev(eth, ndev)) {
 			zx279132_np_offload_flush_all(eth);
 		} else if (ndev->type == ARPHRD_PPP &&
 			   (event == NETDEV_DOWN ||
@@ -3304,6 +3633,8 @@ static int zx_np_offload_debugfs_show(struct seq_file *m, void *v)
 	       sizeof(offload->snap_port_rx_bytes));
 	memcpy(offload->snap_port_tx_bytes, offload->retired_port_tx_bytes,
 	       sizeof(offload->snap_port_tx_bytes));
+	offload->snap_fttr_rx_bytes = offload->retired_fttr_rx_bytes;
+	offload->snap_fttr_tx_bytes = offload->retired_fttr_tx_bytes;
 
 	list_for_each_entry(entry, &offload->flow_list, list) {
 		u64 hw_pkts = entry->total_packets;
@@ -3332,9 +3663,13 @@ static int zx_np_offload_debugfs_show(struct seq_file *m, void *v)
 			lan_pkts += hw_pkts;
 			lan_bytes += hw_bytes;
 		}
-		if (entry->in_port < ZX_MAX_NP_PORTS)
+		if (entry->in_is_fttr)
+			offload->snap_fttr_rx_bytes += hw_bytes;
+		else if (entry->in_port < ZX_MAX_NP_PORTS)
 			offload->snap_port_rx_bytes[entry->in_port] += hw_bytes;
-		if (entry->out_port < ZX_MAX_NP_PORTS)
+		if (entry->out_is_fttr)
+			offload->snap_fttr_tx_bytes += hw_bytes;
+		else if (entry->out_port < ZX_MAX_NP_PORTS)
 			offload->snap_port_tx_bytes[entry->out_port] += hw_bytes;
 	}
 
@@ -3423,6 +3758,10 @@ static int zx_np_offload_debugfs_show(struct seq_file *m, void *v)
 			}
 		}
 	}
+	if (eth->has_chip201 && eth->miniolt_port)
+		seq_printf(m, " fttr0_rx=%llu fttr0_tx=%llu",
+			   offload->snap_fttr_rx_bytes,
+			   offload->snap_fttr_tx_bytes);
 	seq_putc(m, '\n');
 	if (!zx279132_woe_available()) {
 		seq_printf(m,
@@ -3464,7 +3803,7 @@ static int zx_np_offload_debugfs_show(struct seq_file *m, void *v)
 
 		if (!entry->is_ipv6) {
 			seq_printf(m,
-				   "  id=%u(b%u:w%u) v4 %s in=%u out=%u %pI4:%u -> %pI4:%u vlan=%u/%u(p%u) pppoe=%u/%u:0x%04x tcont=%u gem=%u mtu=%u pkts=%llu bytes=%llu\n",
+				   "  id=%u(b%u:w%u) v4 %s in=%u out=%u %pI4:%u -> %pI4:%u vlan=%u/%u(p%u) pppoe=%u/%u:0x%04x tcont=%u gem=%u fttr_gem=%u/%u mtu=%u pkts=%llu bytes=%llu\n",
 				   entry->flow_id, entry->bucket, entry->way,
 				   entry->ip_proto == IPPROTO_TCP ? "TCP" : "UDP",
 				   entry->in_port, entry->out_port,
@@ -3476,10 +3815,11 @@ static int zx_np_offload_debugfs_show(struct seq_file *m, void *v)
 				   entry->rx_pppoe, entry->tx_pppoe,
 				   entry->pppoe_sid,
 				   entry->tcont_idx, entry->gem_id,
+				   entry->rx_gem_id, entry->tx_gem_id,
 				   entry->l3_mtu, hw_pkts, hw_bytes);
 		} else {
 			seq_printf(m,
-				   "  id=%u(b%u:w%u) v6 %s in=%u out=%u [%pI6c]:%u -> [%pI6c]:%u vlan=%u/%u(p%u) pppoe=%u/%u:0x%04x tcont=%u gem=%u mtu=%u pkts=%llu bytes=%llu\n",
+				   "  id=%u(b%u:w%u) v6 %s in=%u out=%u [%pI6c]:%u -> [%pI6c]:%u vlan=%u/%u(p%u) pppoe=%u/%u:0x%04x tcont=%u gem=%u fttr_gem=%u/%u mtu=%u pkts=%llu bytes=%llu\n",
 				   entry->flow_id, entry->bucket, entry->way,
 				   entry->ip_proto == IPPROTO_TCP ? "TCP" : "UDP",
 				   entry->in_port, entry->out_port,
@@ -3491,6 +3831,7 @@ static int zx_np_offload_debugfs_show(struct seq_file *m, void *v)
 				   entry->rx_pppoe, entry->tx_pppoe,
 				   entry->pppoe_sid,
 				   entry->tcont_idx, entry->gem_id,
+				   entry->rx_gem_id, entry->tx_gem_id,
 				   entry->l3_mtu, hw_pkts, hw_bytes);
 		}
 	}

@@ -7,6 +7,9 @@
 
 struct napi_struct;
 struct sk_buff;
+enum tc_setup_type;
+
+#define ZX279132_MINIOLT_FLUSH_ALL	0xffffU
 
 struct zx279132_miniolt_ops {
 	/*
@@ -34,6 +37,16 @@ struct zx279132_miniolt_ops {
 	 * eth->tx_lock when the shared IDM TX ring stops or wakes.
 	 */
 	void (*set_tx_queue)(void *priv, bool stop);
+
+	/*
+	 * Optional NP hardware flow offload hooks for 0x0702 FTTR data frames.
+	 * All callbacks are invoked under RCU read lock (non-sleeping) and
+	 * must not acquire RTNL or zx279132_eth_pon_lock.
+	 */
+	bool (*is_fttr_netdev)(void *priv, const struct net_device *dev);
+	bool (*lookup_offload_gem)(void *priv, u16 gem_id);
+	void (*account_hw_stats)(void *priv, u16 rx_gem, u16 tx_gem,
+				 u64 pkts, u64 bytes);
 };
 
 /* Control/probe entry points must be called from sleepable context. */
@@ -48,6 +61,9 @@ void zx279132_eth_miniolt_unregister(void *priv);
 bool zx279132_eth_miniolt_bound(void *priv);
 int zx279132_eth_miniolt_xmit(const void *frame, unsigned int len,
 			      u16 tpid, u16 tag);
+int zx279132_eth_miniolt_setup_tc(struct net_device *dev,
+				  enum tc_setup_type type, void *type_data);
+void zx279132_eth_miniolt_offload_flush(u16 gem_id);
 
 /*
  * Lockless (RCU) softirq-safe SKB TX fastpath for mini-OLT data frames.

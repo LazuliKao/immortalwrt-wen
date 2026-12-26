@@ -28,6 +28,7 @@
 #include <linux/unaligned.h>
 #include <linux/zx279132_miniolt.h>
 #include <linux/zx279132_pon_np.h>
+#include <net/gro.h>
 #include <net/page_pool/helpers.h>
 
 #include "zx279132_eth.h"
@@ -4584,34 +4585,58 @@ EXPORT_SYMBOL_GPL(zx279132_eth_miniolt_register);
 void zx279132_eth_miniolt_unregister(void *priv)
 {
 	struct zx279132_eth *eth;
+	bool unregistered = false;
 
-	guard(mutex)(&zx279132_eth_pon_lock);
+	mutex_lock(&zx279132_eth_pon_lock);
 	eth = zx279132_eth_singleton;
-	if (!eth || eth->miniolt_priv != priv)
-		return;
+	if (eth && eth->miniolt_priv == priv) {
+		RCU_INIT_POINTER(eth->miniolt_ops, NULL);
+		synchronize_rcu();
+		/*
+		 * Flush any skbs referencing fttr0 out of eth->napi's GRO hash, then
+		 * run a synchronized poll cycle so core __napi_poll() unconditionally
+		 * drains napi->rx_list via gro_normal_list() using only exported APIs.
+		 * Re-schedule afterward in case IDM IRQ masked while disabled.
+		 */
+		napi_disable(&eth->napi);
+		local_bh_disable();
+		napi_gro_flush(&eth->napi, false);
+		local_bh_enable();
+		napi_enable(&eth->napi);
+		local_bh_disable();
+		napi_schedule(&eth->napi);
+		local_bh_enable();
+		napi_disable(&eth->napi);
+		napi_enable(&eth->napi);
+		napi_schedule(&eth->napi);
+		WRITE_ONCE(eth->miniolt_priv, NULL);
+		unregistered = true;
+	}
+	mutex_unlock(&zx279132_eth_pon_lock);
 
-	RCU_INIT_POINTER(eth->miniolt_ops, NULL);
-	synchronize_rcu();
 	/*
-	 * Flush any skbs referencing fttr0 out of eth->napi's GRO hash, then
-	 * run a synchronized poll cycle so core __napi_poll() unconditionally
-	 * drains napi->rx_list via gro_normal_list() using only exported APIs.
-	 * Re-schedule afterward in case IDM IRQ masked while disabled.
+	 * Flush hardware FTTR flows outside zx279132_eth_pon_lock so lock
+	 * ordering never nests pon_lock -> offload->lock against RTNL.
 	 */
-	napi_disable(&eth->napi);
-	local_bh_disable();
-	napi_gro_flush(&eth->napi, false);
-	local_bh_enable();
-	napi_enable(&eth->napi);
-	local_bh_disable();
-	napi_schedule(&eth->napi);
-	local_bh_enable();
-	napi_disable(&eth->napi);
-	napi_enable(&eth->napi);
-	napi_schedule(&eth->napi);
-	WRITE_ONCE(eth->miniolt_priv, NULL);
+	if (unregistered)
+		zx279132_np_offload_flush_fttr(READ_ONCE(zx279132_eth_singleton),
+					       ZX279132_MINIOLT_FLUSH_ALL);
 }
 EXPORT_SYMBOL_GPL(zx279132_eth_miniolt_unregister);
+
+int zx279132_eth_miniolt_setup_tc(struct net_device *dev,
+				  enum tc_setup_type type, void *type_data)
+{
+	return zx279132_eth_setup_tc(dev, type, type_data);
+}
+EXPORT_SYMBOL_GPL(zx279132_eth_miniolt_setup_tc);
+
+void zx279132_eth_miniolt_offload_flush(u16 gem_id)
+{
+	zx279132_np_offload_flush_fttr(READ_ONCE(zx279132_eth_singleton),
+				       gem_id);
+}
+EXPORT_SYMBOL_GPL(zx279132_eth_miniolt_offload_flush);
 
 bool zx279132_eth_miniolt_bound(void *priv)
 {
