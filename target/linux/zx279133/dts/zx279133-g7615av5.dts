@@ -240,9 +240,11 @@
 	mdio {
 		#address-cells = <1>;
 		#size-cells = <0>;
+		reset-delay-us = <50000>;
+		reset-post-delay-us = <300000>;
 
 		phy_2p5g: ethernet-phy@1 {
-			compatible = "ethernet-phy-ieee802.3-c22";
+			compatible = "ethernet-phy-ieee802.3-c45";
 			reg = <1>;
 		};
 

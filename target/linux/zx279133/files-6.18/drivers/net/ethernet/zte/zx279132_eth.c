@@ -71,7 +71,70 @@ static inline void set_clr_bits(void __iomem *reg, u32 set, u32 clr)
 	writel((readl(reg) & ~clr) | set, reg);
 }
 
-/* ---------- MDIO0 (Clause-22) ---------- */
+/* ---------- MDIO0 (Clause 22 and native Clause 45) ---------- */
+
+#define ZX_MDIO_CMD_OP_SHIFT	10
+#define ZX_MDIO_CMD_FACTORY	BIT(12)
+#define ZX_MDIO_CMD_C45		BIT(13)
+#define ZX_MDIO_CMD_START	BIT(14)
+
+/* Caller holds mdio_lock across both phases of a Clause 45 transaction. */
+static int zx279132_mdio_transfer(struct zx279132_eth *eth, u32 cmd)
+{
+	u32 stat;
+	int ret;
+
+	writel(0, eth->mdio + MDIO_STAT);
+	writel(cmd | ZX_MDIO_CMD_START, eth->mdio + MDIO_CMD);
+	ret = readl_poll_timeout(eth->mdio + MDIO_STAT, stat, stat & 1U,
+				 5, 20000);
+	writel(0, eth->mdio + MDIO_STAT);
+	writel(cmd, eth->mdio + MDIO_CMD);
+	return ret;
+}
+
+static int zx279132_mdio_c45_access(struct mii_bus *bus, int addr, int devad,
+				    int reg, u16 val, bool write)
+{
+	struct zx279132_eth *eth = bus->priv;
+	u32 cmd;
+	int ret;
+
+	if (addr < 0 || addr > 31 || devad < 0 || devad > 31 ||
+	    reg < 0 || reg > 0xffff)
+		return -EINVAL;
+
+	mutex_lock(&eth->mdio_lock);
+	/* Preserve non-command bits, as in the factory C45 sequence. */
+	cmd = readl(eth->mdio + MDIO_CMD);
+	cmd &= ~(GENMASK(11, 0) | ZX_MDIO_CMD_START);
+	cmd |= ZX_MDIO_CMD_FACTORY | ZX_MDIO_CMD_C45 | (addr << 5) | devad;
+	if (write)
+		writel(val, eth->mdio + MDIO_WDATA);
+	writel(reg, eth->mdio + MDIO_ADDR);
+	ret = zx279132_mdio_transfer(eth, cmd); /* address phase: op 0 */
+	if (!ret) {
+		cmd |= (write ? 1U : 3U) << ZX_MDIO_CMD_OP_SHIFT;
+		ret = zx279132_mdio_transfer(eth, cmd);
+		if (!ret && !write)
+			ret = readl(eth->mdio + MDIO_RDATA) & 0xffffU;
+	}
+	mutex_unlock(&eth->mdio_lock);
+
+	return ret;
+}
+
+static int zx279132_mdio_read_c45(struct mii_bus *bus, int addr, int devad,
+				  int reg)
+{
+	return zx279132_mdio_c45_access(bus, addr, devad, reg, 0, false);
+}
+
+static int zx279132_mdio_write_c45(struct mii_bus *bus, int addr, int devad,
+				   int reg, u16 val)
+{
+	return zx279132_mdio_c45_access(bus, addr, devad, reg, val, true);
+}
 
 static int zx279132_mdio_read(struct mii_bus *bus, int addr, int reg)
 {
@@ -123,6 +186,7 @@ static int zx279132_mdio_register(struct zx279132_eth *eth)
 {
 	struct device_node *mdio_np;
 	struct mii_bus *bus;
+	u32 reset_us = 25000, reset_post_us = 150000;
 	int ret;
 
 	mdio_np = of_get_child_by_name(eth->dev->of_node, "mdio");
@@ -140,9 +204,11 @@ static int zx279132_mdio_register(struct zx279132_eth *eth)
 		return ret;
 	}
 	if (eth->phy_reset) {
-		msleep(25);
+		of_property_read_u32(mdio_np, "reset-delay-us", &reset_us);
+		of_property_read_u32(mdio_np, "reset-post-delay-us", &reset_post_us);
+		msleep(DIV_ROUND_UP(reset_us, 1000));
 		gpiod_set_value_cansleep(eth->phy_reset, 0);
-		msleep(150);
+		msleep(DIV_ROUND_UP(reset_post_us, 1000));
 	}
 
 	bus = devm_mdiobus_alloc(eth->dev);
@@ -154,6 +220,8 @@ static int zx279132_mdio_register(struct zx279132_eth *eth)
 	bus->name = "zx279132-mdio0";
 	bus->read = zx279132_mdio_read;
 	bus->write = zx279132_mdio_write;
+	bus->read_c45 = zx279132_mdio_read_c45;
+	bus->write_c45 = zx279132_mdio_write_c45;
 	bus->priv = eth;
 	bus->parent = eth->dev;
 	snprintf(bus->id, MII_BUS_ID_SIZE, "%s-mdio0", dev_name(eth->dev));
@@ -2450,40 +2518,54 @@ static void zx279132_xmac_sync_sgmii_an(struct zx279132_eth *eth, u8 xmac_id,
 	mutex_unlock(&eth->xmac_lock);
 }
 
-static void zx279132_rtl822x_serdes_setup(struct phy_device *phydev,
-					  bool arm_loopback)
+static int zx279132_rtl822x_serdes_setup(struct phy_device *phydev)
 {
-	int i, val;
+	int ret;
 
-	phy_clear_bits_mmd(phydev, MDIO_MMD_VEND1, 0x75f3, BIT(0));
-	/* option=0: auto-switch between 2500BASE-X/HiSGMII and SGMII */
-	phy_modify_mmd(phydev, MDIO_MMD_VEND1, 0x697a, 0x003f, 0x0000);
 	phydev->rate_matching = RATE_MATCH_NONE;
 	__set_bit(PHY_INTERFACE_MODE_2500BASEX, phydev->possible_interfaces);
 	__set_bit(PHY_INTERFACE_MODE_SGMII, phydev->possible_interfaces);
 
-	/* Vendor phy_rlt8226_serdes_setting_flow() loopback arming handshake */
-	if (arm_loopback) {
-		phy_set_bits_mmd(phydev, MDIO_MMD_VEND2, 0xa400, BIT(14));
-		for (i = 0; i < 50; i++) {
-			usleep_range(9000, 11000);
-			val = phy_read_mmd(phydev, MDIO_MMD_VEND2, 0xa434);
-			if (val >= 0 && (val & BIT(2)))
-				break;
-		}
-		phy_clear_bits_mmd(phydev, MDIO_MMD_VEND2, 0xa400, BIT(14));
-	}
-	phy_modify_mmd(phydev, MDIO_MMD_VEND1, 0x75b5, 0x0007, 0x0008);
+	/* Factory phy_rlt8226_serdes_setting_flow() skips an unchanged option. */
+	ret = phy_read_mmd(phydev, MDIO_MMD_VEND1, 0x697a);
+	if (ret < 0)
+		return ret;
+	if (!(ret & 0x3f))
+		return 0;
+
+	ret = phy_clear_bits_mmd(phydev, MDIO_MMD_VEND1, 0x75f3, BIT(0));
+	if (ret < 0)
+		return ret;
+	/* option=0: auto-switch between 2500BASE-X/HiSGMII and SGMII */
+	ret = phy_modify_mmd(phydev, MDIO_MMD_VEND1, 0x697a, 0x003f, 0x0000);
+	if (ret < 0)
+		return ret;
+	ret = phy_set_bits_mmd(phydev, MDIO_MMD_VEND2, 0xa400, BIT(14));
+	if (ret < 0)
+		return ret;
+	ret = phy_clear_bits_mmd(phydev, MDIO_MMD_VEND2, 0xa400, BIT(14));
+	if (ret < 0)
+		return ret;
+	ret = phy_set_bits_mmd(phydev, MDIO_MMD_AN, MDIO_CTRL1,
+			       MDIO_AN_CTRL1_RESTART);
+	if (ret < 0)
+		return ret;
+	return phy_modify_mmd(phydev, MDIO_MMD_VEND1, 0x75b5, 0x000f, 0x0008);
 }
 
 static int zx279132_rtl822x_init(struct phy_device *phydev)
 {
-	zx279132_rtl822x_serdes_setup(phydev, true);
+	int ret;
+
+	ret = zx279132_rtl822x_serdes_setup(phydev);
+	if (ret < 0)
+		return ret;
 
 	/* Configure LED0 for 10/100/1000/2500 link + RX/TX activity */
-	phy_modify_mmd(phydev, MDIO_MMD_VEND2, 0xd040, BIT(5), BIT(0));
-	phy_set_bits_mmd(phydev, MDIO_MMD_VEND2, 0xd032, 0x00a7);
-	return 0;
+	ret = phy_modify_mmd(phydev, MDIO_MMD_VEND2, 0xd040, BIT(5), BIT(0));
+	if (ret < 0)
+		return ret;
+	return phy_set_bits_mmd(phydev, MDIO_MMD_VEND2, 0xd032, 0x00a7);
 }
 
 static int zx279132_detect_rtl822x_sds_mode(struct phy_device *phydev, int speed,
@@ -2541,7 +2623,11 @@ static void zx279132_xmac_apply_link(struct zx279132_port *zp,
 
 	opt = phy_read_mmd(phydev, MDIO_MMD_VEND1, 0x697a);
 	if (opt >= 0 && (opt & 0x3f) != 0) {
-		zx279132_rtl822x_serdes_setup(phydev, false);
+		opt = zx279132_rtl822x_serdes_setup(phydev);
+		if (opt < 0) {
+			netdev_err(zp->ndev, "RTL822x SerDes setup failed: %d\n", opt);
+			return;
+		}
 		msleep(20);
 		force_reconfig = true;
 	}
@@ -3549,6 +3635,16 @@ static int zx279132_open(struct net_device *ndev)
 			netdev_err(ndev, "failed to find PHY %pOF\n", zp->phy_np);
 			return -ENODEV;
 		}
+		/* The XMAC setup below uses RTL822x-specific vendor MMDs. */
+		if (phydev->is_c45 &&
+		    phydev->c45_ids.device_ids[MDIO_MMD_PMAPMD] != 0x001cc838 &&
+		    phydev->c45_ids.device_ids[MDIO_MMD_PMAPMD] != 0x001cc849 &&
+		    phydev->c45_ids.device_ids[MDIO_MMD_PMAPMD] != 0x001cc84a) {
+			netdev_err(ndev, "unsupported C45 PHY PMA ID 0x%08x\n",
+				   phydev->c45_ids.device_ids[MDIO_MMD_PMAPMD]);
+			put_device(&phydev->mdio.dev);
+			return -ENODEV;
+		}
 		__set_bit(PHY_INTERFACE_MODE_2500BASEX, phydev->host_interfaces);
 		__set_bit(PHY_INTERFACE_MODE_SGMII, phydev->host_interfaces);
 		ret = phy_connect_direct(ndev, phydev, zx279132_adjust_link,
@@ -3559,9 +3655,18 @@ static int zx279132_open(struct net_device *ndev)
 				   zp->phy_np, ret);
 			return ret;
 		}
-		phy_resume(phydev);
+		ret = phy_resume(phydev);
+		if (ret < 0) {
+			phy_disconnect(phydev);
+			return ret;
+		}
 		msleep(20);
-		zx279132_rtl822x_init(phydev);
+		ret = zx279132_rtl822x_init(phydev);
+		if (ret < 0) {
+			netdev_err(ndev, "RTL822x initialization failed: %d\n", ret);
+			phy_disconnect(phydev);
+			return ret;
+		}
 	} else {
 		phydev = of_phy_connect(ndev, zp->phy_np, zx279132_adjust_link,
 					0, zp->phy_mode);
