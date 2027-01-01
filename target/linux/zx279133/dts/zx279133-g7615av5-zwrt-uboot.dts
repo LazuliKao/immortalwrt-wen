@@ -1,0 +1,65 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+/dts-v1/;
+
+#include "zx279133-g7615av5.dtsi"
+
+/*
+ * ZWRT / zwrt-uboot compatible nand-ubi layout:
+ *  - 0x00000000..0x01700000 (23 MiB): vendor factory/calibration partitions (RO)
+ *  - 0x01700000..0x02700000 (16 MiB): bare FIT kernel (`config-1`)
+ *  - 0x02700000..0x10000000 (217 MiB): shared dynamic linux,ubi (rootfs + rootfs_data)
+ */
+&spifc_flash {
+	partitions {
+		compatible = "fixed-partitions";
+		#address-cells = <1>;
+		#size-cells = <1>;
+
+		partition@0 {
+			label = "u-boot";
+			reg = <0x00000000 0x00300000>;
+			read-only;
+		};
+
+		partition@300000 {
+			label = "others";
+			reg = <0x00300000 0x00200000>;
+			read-only;
+		};
+
+		partition@500000 {
+			label = "parameter tags";
+			reg = <0x00500000 0x00200000>;
+			read-only;
+		};
+
+		partition@700000 {
+			label = "wlan";
+			reg = <0x00700000 0x00200000>;
+			read-only;
+		};
+
+		partition@900000 {
+			label = "usercfg";
+			reg = <0x00900000 0x00800000>;
+			read-only;
+		};
+
+		partition@1100000 {
+			label = "middle";
+			reg = <0x01100000 0x00600000>;
+			read-only;
+		};
+
+		partition@1700000 {
+			label = "kernel";
+			reg = <0x01700000 0x01000000>;
+		};
+
+		partition@2700000 {
+			compatible = "linux,ubi";
+			label = "ubi";
+			reg = <0x02700000 0x0d900000>;
+		};
+	};
+};

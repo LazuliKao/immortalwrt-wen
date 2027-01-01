@@ -27,18 +27,7 @@ define Device/zte_g7611v2
 endef
 TARGET_DEVICES += zte_g7611v2
 
-define Device/zte_g7615av5
-  $(call Device/FitImage)
-  DEVICE_VENDOR := ZTE
-  DEVICE_MODEL := ZXHN G7615AV5
-  SOC := zx279133
-  BLOCKSIZE := 128k
-  PAGESIZE := 2048
-  KERNEL_IN_UBI := 1
-  IMAGES := sysupgrade.bin factory-ubi.bin
-  IMAGE/sysupgrade.bin := sysupgrade-tar | append-metadata
-  IMAGE/factory-ubi.bin := append-ubi
-  DEVICE_PACKAGES += kmod-gpio-button-hotplug $(ZX279133_USB_PACKAGES) \
+ZTE_G7615AV5_PACKAGES := kmod-gpio-button-hotplug $(ZX279133_USB_PACKAGES) \
 	i2c-tools mtd pciutils kmod-mt7915e kmod-mt7916-firmware \
 	wpad-basic-mbedtls iw iwinfo libiwinfo iperf3 htop \
 	kmod-nft-bridge kmod-nft-offload \
@@ -46,5 +35,42 @@ define Device/zte_g7615av5
 	luci luci-ssl default-settings-chn luci-i18n-base-zh-cn luci-i18n-firewall-zh-cn \
 	luci-app-pon luci-i18n-pon-zh-cn \
 	luci-app-zx279133-hw luci-i18n-zx279133-hw-zh-cn
+
+define Device/zte_g7615av5-bootweb
+  $(call Device/FitImage)
+  BOARD_NAME := zte_g7615av5
+  DEVICE_VENDOR := ZTE
+  DEVICE_MODEL := ZXHN G7615AV5
+  DEVICE_VARIANT := bootweb
+  SOC := zx279133
+  BLOCKSIZE := 128k
+  PAGESIZE := 2048
+  KERNEL_IN_UBI := 1
+  IMAGES := sysupgrade.bin factory-ubi.bin
+  IMAGE/sysupgrade.bin := sysupgrade-tar dtb=$$(KDIR)/image-$$(DEVICE_DTS).dtb | append-metadata
+  IMAGE/factory-ubi.bin := append-ubi
+  DEVICE_PACKAGES += $(ZTE_G7615AV5_PACKAGES)
+  SUPPORTED_DEVICES := zte,g7615av5 zte,zxhn-g7615av5
 endef
-TARGET_DEVICES += zte_g7615av5
+TARGET_DEVICES += zte_g7615av5-bootweb
+
+# ZWRT / zwrt-uboot compatible layout (16 MiB bare FIT kernel @ 0x01700000
+# + 217 MiB shared UBI @ 0x02700000). Uses BOARD_NAME := zte_g7615av5 and
+# matching SUPPORTED_DEVICES so sysupgrade-tar passes platform checks on both
+# ZWRT and immortalwrt-wen.
+define Device/zte_g7615av5-zwrt-uboot
+  $(call Device/FitImage32)
+  BOARD_NAME := zte_g7615av5
+  DEVICE_VENDOR := ZTE
+  DEVICE_MODEL := ZXHN G7615AV5
+  DEVICE_VARIANT := zwrt-uboot
+  SOC := zx279133
+  BLOCKSIZE := 128k
+  PAGESIZE := 2048
+  KERNEL_SIZE := 16384k
+  IMAGES := sysupgrade.bin
+  IMAGE/sysupgrade.bin := sysupgrade-tar dtb=$$(KDIR)/image-$$(DEVICE_DTS).dtb | append-metadata
+  DEVICE_PACKAGES += $(ZTE_G7615AV5_PACKAGES)
+  SUPPORTED_DEVICES := zte,g7615av5 zte,zxhn-g7615av5
+endef
+TARGET_DEVICES += zte_g7615av5-zwrt-uboot

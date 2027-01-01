@@ -25,6 +25,15 @@ define Device/FitImage
   KERNEL_NAME := Image
 endef
 
+# Standard 32-bit FIT (#address-cells = <1>, config-1) matching ZWRT /
+# zwrt-uboot / stock 133s U-Boot `bootm 0x88000000#config-1`.
+define Device/FitImage32
+  KERNEL_SUFFIX := -uImage.itb
+  KERNEL = kernel-bin | libdeflate-gzip | fit gzip $$(KDIR)/image-$$(DEVICE_DTS).dtb
+  KERNEL_INITRAMFS = kernel-bin | libdeflate-gzip | fit gzip $$(KDIR)/image-$$(DEVICE_DTS).dtb with-initrd
+  KERNEL_NAME := Image
+endef
+
 include $(SUBTARGET).mk
 
 $(eval $(call BuildImage))
