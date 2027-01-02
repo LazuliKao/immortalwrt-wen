@@ -1,0 +1,107 @@
+From: LazuliKao <LazuliKao233@outlook.com>
+Subject: [PATCH] netfilter: nf_flow_table: support VLAN bridge ports in bridge flowtable offload
+
+When a bridge port is an 802.1Q VLAN sub-interface (such as fttrN@fttr0),
+the flowtable binds to the underlying real device rather than the VLAN
+upper device. In flow_offload_bridge_init() and nft_dev_fill_bridge_path():
+
+1. Defer flowtable device membership checks until after dev_fill_bridge_path()
+   resolves info.indev (matching nft_dev_forward_path()), and verify that
+   stack.path[1].dev matches the bridge egress port dst_dev.
+2. Skip the outer VLAN(s) of the ingress bridge port (port_vlans) when
+   populating the opposite bridge path so ingress port tags do not leak onto
+   the egress port or overflow NF_FLOW_TABLE_ENCAP_MAX.
+3. Reject bridge flows carrying additional bridge-level encaps on top of
+   VLAN bridge ports (info.num_encaps > info.port_vlans), because the
+   software fastpath pops all encap_num tags and only relies on out.ifidx
+   to push the egress port VLAN.
+4. Propagate bridge_path, bridge_vlan and port_vlans to the flow tuple so
+   direct-xmit FDB move teardown works for bridge flowtable entries too.
+
+--- a/net/netfilter/nf_flow_table_path.c
++++ b/net/netfilter/nf_flow_table_path.c
+@@ -337,7 +337,8 @@ static int nft_dev_fill_bridge_path(stru
+ 				    const struct net_device *src_dev,
+ 				    const struct net_device *dst_dev,
+ 				    unsigned char *src_ha,
+-				    unsigned char *dst_ha)
++				    unsigned char *dst_ha,
++				    u8 skip_vlans)
+ {
+ 	struct flow_offload_tuple_rhash *th = flow->tuplehash;
+ 	struct net_device_path_ctx ctx = {};
+@@ -345,7 +346,7 @@ static int nft_dev_fill_bridge_path(stru
+ 	struct nft_forward_info info = {};
+ 	int i, j = 0;
+ 
+-	for (i = th[dir].tuple.encap_num - 1; i >= 0 ; i--) {
++	for (i = th[dir].tuple.encap_num - 1; i >= (int)skip_vlans; i--) {
+ 		if (info.num_encaps >= NF_FLOW_TABLE_ENCAP_MAX)
+ 			return -1;
+ 
+@@ -371,12 +372,23 @@ static int nft_dev_fill_bridge_path(stru
+ 	if (dev_fill_bridge_path(&ctx, &stack) < 0)
+ 		return -1;
+ 
+-	nft_dev_path_info(&stack, &info, dst_ha, &ft->data);
++	if (stack.num_paths < 2 ||
++	    stack.path[0].type != DEV_PATH_BRIDGE ||
++	    stack.path[1].dev != dst_dev)
++		return -1;
++
++	if (nft_dev_path_info(&stack, &info, dst_ha, &ft->data) < 0)
++		return -1;
++
++	if (!info.indev || !info.outdev || !info.hw_outdev ||
++	    !nft_flowtable_find_dev(info.indev, ft))
++		return -1;
+ 
+-	if (!info.indev || info.indev != dst_dev)
++	if (info.port_vlans && info.num_encaps > info.port_vlans)
+ 		return -1;
+ 
+ 	th[!dir].tuple.iifidx = info.indev->ifindex;
++	th[!dir].tuple.in_vlan_ingress = 0;
+ 	for (i = info.num_encaps - 1; i >= 0; i--) {
+ 		th[!dir].tuple.encap[j].id = info.encap[i].id;
+ 		th[!dir].tuple.encap[j].proto = info.encap[i].proto;
+@@ -391,6 +403,9 @@ static int nft_dev_fill_bridge_path(stru
+ 	ether_addr_copy(th[dir].tuple.out.h_dest, dst_ha);
+ 	th[dir].tuple.out.ifidx = info.outdev->ifindex;
+ 	th[dir].tuple.out.hw_ifidx = info.hw_outdev->ifindex;
++	th[dir].tuple.bridge_path = info.bridge_path;
++	th[dir].tuple.bridge_vlan = info.bridge_vlan;
++	th[dir].tuple.port_vlans = info.port_vlans;
+ 	th[dir].tuple.xmit_type = FLOW_OFFLOAD_XMIT_DIRECT;
+ 
+ 	return 0;
+@@ -407,11 +422,11 @@ int flow_offload_bridge_init(struct flow
+ 	int err, i = 0;
+ 
+ 	in_dev = nft_in(pkt);
+-	if (!in_dev || !nft_flowtable_find_dev(in_dev, ft))
++	if (!in_dev)
+ 		return -1;
+ 
+ 	out_dev = nft_out(pkt);
+-	if (!out_dev || !nft_flowtable_find_dev(out_dev, ft))
++	if (!out_dev)
+ 		return -1;
+ 
+ 	tuple =  &flow->tuplehash[!dir].tuple;
+@@ -444,12 +459,13 @@ int flow_offload_bridge_init(struct flow
+ 	tuple->encap_num = i;
+ 
+ 	err = nft_dev_fill_bridge_path(flow, ft, !dir, out_dev, in_dev,
+-				       eth->h_dest, eth->h_source);
++				       eth->h_dest, eth->h_source, 0);
+ 	if (err < 0)
+ 		return err;
+ 
+ 	err = nft_dev_fill_bridge_path(flow, ft, dir, in_dev, out_dev,
+-				       eth->h_source, eth->h_dest);
++				       eth->h_source, eth->h_dest,
++				       flow->tuplehash[!dir].tuple.port_vlans);
+ 	if (err < 0)
+ 		return err;
+ 
