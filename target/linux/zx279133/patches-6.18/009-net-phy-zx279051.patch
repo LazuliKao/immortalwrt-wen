@@ -162,7 +162,7 @@ Subject: [PATCH] net: phy: add ZX279051 PHY support
 +#endif /* __ZX279051_FULLMASK_H */
 --- /dev/null
 +++ b/drivers/net/phy/zx279051.c
-@@ -0,0 +1,1303 @@
+@@ -0,0 +1,1329 @@
 +// SPDX-License-Identifier: GPL-2.0-only
 +
 +#include <linux/bitfield.h>
@@ -215,6 +215,20 @@ Subject: [PATCH] net: phy: add ZX279051 PHY support
 +	u16 saved_c22_12;
 +	unsigned long nbaset_settle_until;
 +};
++
++static int zx279051_drv_read_mmd(struct phy_device *phydev, int devad,
++				 u16 regnum)
++{
++	return __mdiobus_c45_read(phydev->mdio.bus, phydev->mdio.addr,
++				  devad, regnum);
++}
++
++static int zx279051_drv_write_mmd(struct phy_device *phydev, int devad,
++				  u16 regnum, u16 val)
++{
++	return __mdiobus_c45_write(phydev->mdio.bus, phydev->mdio.addr,
++				   devad, regnum, val);
++}
 +
 +static int zx279051_read_mmd(struct phy_device *phydev, int devad, u16 regnum)
 +{
@@ -289,7 +303,7 @@ Subject: [PATCH] net: phy: add ZX279051 PHY support
 +		cfctrl += 6;
 +	else if (temp <= 0x6f0a)
 +		cfctrl += 3;
-+	else if (temp > 0x7350)
++	else if (temp > 0x7350 && cfctrl > 0)
 +		cfctrl--;
 +
 +	ret = zx279051_write_mmd(phydev, MDIO_MMD_VEND1,
@@ -480,7 +494,7 @@ Subject: [PATCH] net: phy: add ZX279051 PHY support
 +#define ZX279051_APB_XPCS_POWER_ON	0x0440
 +#define ZX279051_APB_XPCS_POWER_OFF	0x0c40
 +#define ZX279051_STABLE_RETRIES		20
-+#define ZX279051_STABLE_DELAY_US	4295
++#define ZX279051_STABLE_DELAY_US	1000
 +#define ZX279051_REG_801E		0x801e
 +#define ZX279051_REG_801E_1G		180
 +#define ZX279051_REG_801E_2P5G		0
@@ -702,22 +716,20 @@ Subject: [PATCH] net: phy: add ZX279051 PHY support
 +		return ret;
 +
 +	ret = zx279051_serdes_wait_stable(phydev);
-+	if (ret) {
-+		/* phy_051_xpcs_power_ctrl(): power-cycle the internal XPCS. */
-+		ret = zx279051_apb_write(phydev, ZX279051_APB_XPCS_POWER,
-+					 ZX279051_APB_XPCS_POWER_OFF);
-+		if (ret)
-+			return ret;
-+		usleep_range(ZX279051_STABLE_DELAY_US,
-+			     ZX279051_STABLE_DELAY_US + 100);
-+		ret = zx279051_apb_write(phydev, ZX279051_APB_XPCS_POWER,
-+					 ZX279051_APB_XPCS_POWER_ON);
-+		if (ret)
-+			return ret;
-+		ret = zx279051_serdes_wait_stable(phydev);
-+		if (ret)
-+			return ret;
-+	}
++	if (ret)
++		return ret;
++
++	/* Power-cycle the internal XPCS once the Uni SerDes clock is stable. */
++	ret = zx279051_apb_write(phydev, ZX279051_APB_XPCS_POWER,
++				 ZX279051_APB_XPCS_POWER_OFF);
++	if (ret)
++		return ret;
++	usleep_range(ZX279051_STABLE_DELAY_US,
++		     ZX279051_STABLE_DELAY_US + 100);
++	ret = zx279051_apb_write(phydev, ZX279051_APB_XPCS_POWER,
++				 ZX279051_APB_XPCS_POWER_ON);
++	if (ret)
++		return ret;
 +
 +	ret = zx279051_apb_read(phydev, ZX279051_APB_STABLE_STATUS, &stable);
 +	if (ret)
@@ -1192,9 +1204,8 @@ Subject: [PATCH] net: phy: add ZX279051 PHY support
 +		return;
 +
 +	/*
-+	 * Gate the Uni-side SerDes off on link drop so reconnect always performs a
-+	 * Uni-side SerDes off on link drop so reconnect always performs a
-+	 * clean bring-up and re-synchronises the MAC / companion switch.
++	 * Gate the Uni-side SerDes off on link drop so reconnect always
++	 * performs a clean bring-up and re-synchronises the MAC / companion switch.
 +	 */
 +	zx279051_apb_write(phydev, ZX279051_APB_PROFILE_GATE,
 +			   ZX279051_APB_PROFILE_START);
@@ -1205,10 +1216,10 @@ Subject: [PATCH] net: phy: add ZX279051 PHY support
 +
 +/*
 + * Also power-cycle the line PHY after every link drop: down on this poll,
-+ * link drop: down on this poll, up again on the next one.  Without it a link
-+ * that follows a 2.5G one may come up at 1G with a badly converged receiver or
-+ * transmitter: about one out of three such links lost most frames to CRC errors
-+ * on the far side until it was trained again.
++ * up again on the next one.  Without it a link that follows a 2.5G one may
++ * come up at 1G with a badly converged receiver or transmitter: about one out
++ * of three such links lost most frames to CRC errors on the far side until it
++ * was trained again.
 + */
 +static int zx279051_link_lost(struct phy_device *phydev)
 +{
@@ -1250,7 +1261,13 @@ Subject: [PATCH] net: phy: add ZX279051 PHY support
 +	ret = zx279051_set_linkmode(phydev);
 +	if (ret)
 +		return ret;
-+	return zx279051_host_bringup(phydev);
++	ret = zx279051_host_bringup(phydev);
++	if (ret == -ETIMEDOUT) {
++		phydev_warn(phydev,
++			    "Uni SerDes bring-up timed out during AN config, retrying\n");
++		return 0;
++	}
++	return ret;
 +}
 +
 +static int zx279051_read_lpa(struct phy_device *phydev)
@@ -1398,6 +1415,13 @@ Subject: [PATCH] net: phy: add ZX279051 PHY support
 +	if (priv->host_interface != interface ||
 +	    priv->host_speed_code != speed_code) {
 +		ret = zx279051_host_bringup(phydev);
++		if (ret == -ETIMEDOUT) {
++			phydev_warn(phydev,
++				    "Uni SerDes bring-up timed out, retrying\n");
++			phydev->link = 0;
++			phydev->autoneg_complete = 0;
++			return 0;
++		}
 +		if (ret)
 +			return ret;
 +	}
@@ -1454,6 +1478,8 @@ Subject: [PATCH] net: phy: add ZX279051 PHY support
 +		.read_status	= zx279051_read_status,
 +		.suspend	= zx279051_suspend,
 +		.resume		= zx279051_line_power_up,
++		.read_mmd	= zx279051_drv_read_mmd,
++		.write_mmd	= zx279051_drv_write_mmd,
 +	},
 +};
 +module_phy_driver(zx279051_driver);
