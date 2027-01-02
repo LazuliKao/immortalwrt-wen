@@ -2868,8 +2868,11 @@ static int zx_np_flow_replace(struct zx279132_np_offload *offload,
 
 	/*
 	 * Decode outer 0x0702 FTTR GEM tag and optional inner 802.1Q tag.
-	 * Non-FTTR ports remain single-VLAN in v1; same-port FTTR hairpin and
-	 * egress PPPoE on FTTR are rejected until hardware-verified.
+	 * Non-FTTR ports remain single-VLAN in v1; true same-port FTTR hairpin
+	 * (fttrN <-> fttrM) and egress PPPoE on FTTR are rejected until
+	 * hardware-verified. Distinct logical ports sharing the Chip_201 link
+	 * (0x0702 fttr0 <-> 0x0703 lan1) use separate rx_outer_mode keys and
+	 * egress private tags, so they are allowed.
 	 */
 	if (in_is_fttr) {
 		if (!in_vlan_cnt || in_vlans[0].proto != htons(ETH_P_8021Q) ||
@@ -2915,8 +2918,14 @@ static int zx_np_flow_replace(struct zx279132_np_offload *offload,
 	}
 
 	if (in_port == out_port && (in_is_fttr || out_is_fttr)) {
-		ret = -EOPNOTSUPP;
-		goto out_put_in;
+		bool fttr_lan_pair =
+			(in_is_fttr && !out_is_fttr && out_miniolt_tpid == 0x0703U) ||
+			(!in_is_fttr && in_miniolt_tpid == 0x0703U && out_is_fttr);
+
+		if (!fttr_lan_pair) {
+			ret = -EOPNOTSUPP;
+			goto out_put_in;
+		}
 	}
 
 	if (!is_ipv6) {
