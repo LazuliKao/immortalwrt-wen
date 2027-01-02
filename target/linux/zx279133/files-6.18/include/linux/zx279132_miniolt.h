@@ -63,7 +63,14 @@ int zx279132_eth_miniolt_xmit(const void *frame, unsigned int len,
 			      u16 tpid, u16 tag);
 int zx279132_eth_miniolt_setup_tc(struct net_device *dev,
 				  enum tc_setup_type type, void *type_data);
-void zx279132_eth_miniolt_offload_flush(u16 gem_id);
+/*
+ * Synchronously purge offloaded FTTR flows for @gem_id (or
+ * ZX279132_MINIOLT_FLUSH_ALL) on behalf of the registered @priv owner.
+ * Returns 0 only when all matching hardware entries were invalidated,
+ * -ENODEV if @priv is not currently bound, or a negative errno on hardware
+ * invalidation failure.
+ */
+int zx279132_eth_miniolt_offload_flush(void *priv, u16 gem_id);
 
 /*
  * Lockless (RCU) softirq-safe SKB TX fastpath for mini-OLT data frames.

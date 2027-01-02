@@ -2056,17 +2056,32 @@ static void zx_np_account_port_stats(struct zx279132_eth *eth,
 	}
 }
 
-static void zx_np_flow_remove_locked(struct zx279132_np_offload *offload,
-				     struct zx_np_flow_entry *entry)
+static int zx_np_flow_remove_locked(struct zx279132_np_offload *offload,
+				    struct zx_np_flow_entry *entry)
 {
 	u32 row_base = zx_np_slot_eram_row(offload, entry->flow_id);
 	u64 final_pkts = entry->total_packets;
 	u64 final_bytes = entry->total_bytes;
 	u64 pkts_now = 0, bytes_now = 0;
 	u64 rem_pkts = 0, rem_bytes = 0;
+	int ret;
 
 	/* Clear Row +0 (valid=0) first, then collect final stats before zeroing STAT row */
-	zx_np_eram_write_row(offload, row_base, 0, 0, 0, 0);
+	ret = zx_np_eram_write_row(offload, row_base, 0, 0, 0, 0);
+	if (ret) {
+		/*
+		 * Keep the slot, MAC pair ref, and flow_list entry intact so
+		 * the hardware slot cannot be reused while still valid and a
+		 * later flush/evict can retry. Unhash from flow_ht so a new
+		 * flow reusing the same cookie address is not aliased to it.
+		 */
+		if (!hlist_unhashed(&entry->hnode))
+			hlist_del_init(&entry->hnode);
+		dev_err_ratelimited(offload->eth->dev,
+				    "failed to invalidate NP flow slot %u (row 0x%x): %d\n",
+				    entry->flow_id, row_base, ret);
+		return ret;
+	}
 	if (!zx_np_read_flow_stats(offload, entry->flow_id, &pkts_now, &bytes_now)) {
 		if (pkts_now > entry->last_packets)
 			rem_pkts = pkts_now - entry->last_packets;
@@ -2101,13 +2116,18 @@ static void zx_np_flow_remove_locked(struct zx279132_np_offload *offload,
 		offload->retired_port_tx_bytes[entry->out_port] += final_bytes;
 	}
 
-	zx_np_eram_write_row(offload, ZX_NP_STAT_BASE_ROW + entry->flow_id,
-			     0, 0, 0, 0);
+	ret = zx_np_eram_write_row(offload, ZX_NP_STAT_BASE_ROW + entry->flow_id,
+				   0, 0, 0, 0);
+	if (ret)
+		dev_warn_ratelimited(offload->eth->dev,
+				     "failed to zero NP flow stat row %u: %d\n",
+				     entry->flow_id, ret);
 
 	zx_np_release_mac_pair_locked(offload, entry->mac_pair_id);
 	offload->slots[entry->flow_id] = NULL;
 	clear_bit(entry->flow_id, offload->slot_used);
-	hash_del(&entry->hnode);
+	if (!hlist_unhashed(&entry->hnode))
+		hlist_del_init(&entry->hnode);
 	list_del(&entry->list);
 
 	if (offload->flows_active)
@@ -2116,6 +2136,7 @@ static void zx_np_flow_remove_locked(struct zx279132_np_offload *offload,
 
 	zx_np_sync_spa_locked(offload);
 	kfree(entry);
+	return 0;
 }
 
 static bool zx_np_bucket_has_free_way(const struct zx279132_np_offload *offload,
@@ -2241,7 +2262,8 @@ static int zx_np_evict_victim_locked(struct zx279132_np_offload *offload,
 		struct zx_np_flow_entry *v =
 			offload->slots[(bucket << 3) | idle_way];
 
-		zx_np_flow_remove_locked(offload, v);
+		if (zx_np_flow_remove_locked(offload, v))
+			return -1;
 		offload->flows_evicted++;
 		return idle_way;
 	}
@@ -2249,7 +2271,8 @@ static int zx_np_evict_victim_locked(struct zx279132_np_offload *offload,
 		struct zx_np_flow_entry *v =
 			offload->slots[(bucket << 3) | mice_way];
 
-		zx_np_flow_remove_locked(offload, v);
+		if (zx_np_flow_remove_locked(offload, v))
+			return -1;
 		offload->flows_evicted++;
 		return mice_way;
 	}
@@ -2333,7 +2356,7 @@ static bool zx_np_fttr_gem_admitted(struct zx279132_eth *eth, u16 gem_id)
 	const struct zx279132_miniolt_ops *ops;
 	bool ok = false;
 
-	if (!gem_id || gem_id > VLAN_VID_MASK)
+	if (!gem_id || gem_id >= VLAN_VID_MASK)
 		return false;
 
 	rcu_read_lock();
@@ -3227,6 +3250,7 @@ static int zx_np_flow_destroy(struct zx279132_np_offload *offload,
 			      struct flow_cls_offload *cls_flow)
 {
 	struct zx_np_flow_entry *entry;
+	int ret;
 
 	mutex_lock(&offload->lock);
 	entry = zx_np_flow_lookup_locked(offload, cls_flow->cookie);
@@ -3234,9 +3258,9 @@ static int zx_np_flow_destroy(struct zx279132_np_offload *offload,
 		mutex_unlock(&offload->lock);
 		return -ENOENT;
 	}
-	zx_np_flow_remove_locked(offload, entry);
+	ret = zx_np_flow_remove_locked(offload, entry);
 	mutex_unlock(&offload->lock);
-	return 0;
+	return ret;
 }
 
 static int zx_np_flow_stats(struct zx279132_np_offload *offload,
@@ -3466,24 +3490,42 @@ void zx279132_np_offload_flush_port(struct zx279132_eth *eth, u8 np_port)
 	mutex_unlock(&offload->lock);
 }
 
-void zx279132_np_offload_flush_fttr(struct zx279132_eth *eth, u16 gem_id)
+int zx279132_np_offload_flush_fttr(struct zx279132_eth *eth, u16 gem_id)
 {
-	struct zx279132_np_offload *offload = eth ? eth->offload : NULL;
+	struct zx279132_np_offload *offload;
 	struct zx_np_flow_entry *entry, *tmp;
+	int ret = 0;
 
-	if (!offload)
-		return;
+	if (!eth)
+		return -ENODEV;
+
+	offload = READ_ONCE(eth->offload);
+	if (!offload) {
+		/*
+		 * Probe initializes eth->offload before publishing the
+		 * singleton and remove drains offload_rwsem before teardown,
+		 * so NULL here means NP offload was never activated and no
+		 * hardware flows exist.
+		 */
+		return 0;
+	}
 
 	mutex_lock(&offload->lock);
 	list_for_each_entry_safe(entry, tmp, &offload->flow_list, list) {
+		int err;
+
 		if (!entry->in_is_fttr && !entry->out_is_fttr)
 			continue;
 		if (gem_id == ZX279132_MINIOLT_FLUSH_ALL ||
 		    (entry->in_is_fttr && entry->rx_gem_id == gem_id) ||
-		    (entry->out_is_fttr && entry->tx_gem_id == gem_id))
-			zx_np_flow_remove_locked(offload, entry);
+		    (entry->out_is_fttr && entry->tx_gem_id == gem_id)) {
+			err = zx_np_flow_remove_locked(offload, entry);
+			if (err && !ret)
+				ret = err;
+		}
 	}
 	mutex_unlock(&offload->lock);
+	return ret;
 }
 
 struct dentry *zx279132_np_offload_get_dbg_dir(struct zx279132_eth *eth)
@@ -4007,7 +4049,7 @@ int zx279132_np_offload_init(struct zx279132_eth *eth)
 				   &offload->woe_txp_flags);
 	}
 
-	eth->offload = offload;
+	WRITE_ONCE(eth->offload, offload);
 	dev_info(eth->dev,
 		 "ZX279132 NP hardware flow offload ready (ERAM %u flows = %ux%u, PPU PC=0x%04x..0x%04x, %u insns)\n",
 		 offload->flows_max, offload->num_buckets, ZX_NP_FLOW_WAYS,
@@ -4029,7 +4071,7 @@ void zx279132_np_offload_exit(struct zx279132_eth *eth)
 	if (!offload)
 		return;
 
-	eth->offload = NULL;
+	WRITE_ONCE(eth->offload, NULL);
 	if (offload->indr_registered) {
 		flow_indr_dev_unregister(zx_np_indr_setup_cb, offload,
 					 zx_np_block_ctx_release);
@@ -4044,6 +4086,19 @@ void zx279132_np_offload_exit(struct zx279132_eth *eth)
 	offload->enabled = false;
 	zx_np_flush_all_locked(offload);
 	zx_np_sync_spa_locked(offload);
+	if (!list_empty(&offload->flow_list)) {
+		struct zx_np_flow_entry *entry, *tmp;
+
+		dev_warn(eth->dev,
+			 "tearing down NP offload with unremoved flow entries\n");
+		list_for_each_entry_safe(entry, tmp, &offload->flow_list, list) {
+			if (!hlist_unhashed(&entry->hnode))
+				hlist_del_init(&entry->hnode);
+			list_del(&entry->list);
+			kfree(entry);
+		}
+		offload->flows_active = 0;
+	}
 	offload->hw_ready = false;
 	{
 		u32 s;

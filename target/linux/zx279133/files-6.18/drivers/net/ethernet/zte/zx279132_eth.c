@@ -23,6 +23,7 @@
 #include <linux/phy.h>
 #include <linux/platform_device.h>
 #include <linux/rcupdate.h>
+#include <linux/rwsem.h>
 #include <linux/slab.h>
 #include <linux/u64_stats_sync.h>
 #include <linux/unaligned.h>
@@ -34,6 +35,7 @@
 #include "zx279132_eth.h"
 
 static DEFINE_MUTEX(zx279132_eth_pon_lock);
+static DECLARE_RWSEM(zx279132_eth_offload_rwsem);
 static struct zx279132_eth *zx279132_eth_singleton;
 
 static uint cpu_start_pc;
@@ -4360,13 +4362,13 @@ static int zx279132_eth_probe(struct platform_device *pdev)
 	idm_w(eth, IDM_INT_MASK, eth->idm_mask_shadow);
 	nppt_w(eth, NPPT_SIPC_CTRL, 0x3U);
 
-	mutex_lock(&zx279132_eth_pon_lock);
-	zx279132_eth_singleton = eth;
-	mutex_unlock(&zx279132_eth_pon_lock);
-
 	ret = zx279132_np_offload_init(eth);
 	if (ret)
 		dev_warn(dev, "NP hardware offload init failed: %d\n", ret);
+
+	mutex_lock(&zx279132_eth_pon_lock);
+	WRITE_ONCE(zx279132_eth_singleton, eth);
+	mutex_unlock(&zx279132_eth_pon_lock);
 
 	ret = zx279132_woe_init(eth, pdev);
 	if (ret && ret != -ENODEV)
@@ -4407,6 +4409,10 @@ static void zx279132_eth_remove(struct platform_device *pdev)
 	WRITE_ONCE(eth->pon_priv, NULL);
 	WRITE_ONCE(eth->miniolt_priv, NULL);
 	mutex_unlock(&zx279132_eth_pon_lock);
+
+	/* Drain any in-flight singleton offload flush readers before teardown. */
+	down_write(&zx279132_eth_offload_rwsem);
+	up_write(&zx279132_eth_offload_rwsem);
 
 	zx279132_woe_exit(eth);
 	zx279132_np_offload_exit(eth);
@@ -4689,7 +4695,9 @@ EXPORT_SYMBOL_GPL(zx279132_eth_pon_setup_tc);
 
 void zx279132_eth_pon_offload_flush(void)
 {
+	down_read(&zx279132_eth_offload_rwsem);
 	zx279132_np_offload_flush_all(READ_ONCE(zx279132_eth_singleton));
+	up_read(&zx279132_eth_offload_rwsem);
 }
 EXPORT_SYMBOL_GPL(zx279132_eth_pon_offload_flush);
 
@@ -4804,9 +4812,20 @@ void zx279132_eth_miniolt_unregister(void *priv)
 	 * Flush hardware FTTR flows outside zx279132_eth_pon_lock so lock
 	 * ordering never nests pon_lock -> offload->lock against RTNL.
 	 */
-	if (unregistered)
-		zx279132_np_offload_flush_fttr(READ_ONCE(zx279132_eth_singleton),
-					       ZX279132_MINIOLT_FLUSH_ALL);
+	if (unregistered) {
+		down_read(&zx279132_eth_offload_rwsem);
+		eth = READ_ONCE(zx279132_eth_singleton);
+		if (eth) {
+			int flush_ret = zx279132_np_offload_flush_fttr(
+					eth, ZX279132_MINIOLT_FLUSH_ALL);
+
+			if (flush_ret)
+				dev_err(eth->dev,
+					"failed to flush FTTR offload flows on unregister: %d\n",
+					flush_ret);
+		}
+		up_read(&zx279132_eth_offload_rwsem);
+	}
 }
 EXPORT_SYMBOL_GPL(zx279132_eth_miniolt_unregister);
 
@@ -4817,10 +4836,30 @@ int zx279132_eth_miniolt_setup_tc(struct net_device *dev,
 }
 EXPORT_SYMBOL_GPL(zx279132_eth_miniolt_setup_tc);
 
-void zx279132_eth_miniolt_offload_flush(u16 gem_id)
+int zx279132_eth_miniolt_offload_flush(void *priv, u16 gem_id)
 {
-	zx279132_np_offload_flush_fttr(READ_ONCE(zx279132_eth_singleton),
-				       gem_id);
+	struct zx279132_eth *eth;
+	bool bound;
+	int ret;
+
+	if (!priv)
+		return -EINVAL;
+
+	down_read(&zx279132_eth_offload_rwsem);
+	eth = READ_ONCE(zx279132_eth_singleton);
+	rcu_read_lock();
+	bound = eth && eth->has_chip201 &&
+		READ_ONCE(eth->miniolt_priv) == priv &&
+		rcu_dereference(eth->miniolt_ops);
+	rcu_read_unlock();
+	if (!bound) {
+		up_read(&zx279132_eth_offload_rwsem);
+		return -ENODEV;
+	}
+
+	ret = zx279132_np_offload_flush_fttr(eth, gem_id);
+	up_read(&zx279132_eth_offload_rwsem);
+	return ret;
 }
 EXPORT_SYMBOL_GPL(zx279132_eth_miniolt_offload_flush);
 
