@@ -1,10 +1,58 @@
 #!/bin/sh
 
+fttr_has_bridge_port() {
+	local p
+
+	for p in /sys/class/net/*/brif/fttr*; do
+		[ -e "$p" ] && return 0
+	done
+	return 1
+}
+
+flowtable_has_fttr0() {
+	local ft fb
+
+	[ -x /usr/sbin/nft ] || return 0
+	ft="$(nft list flowtable inet fw4 ft 2>/dev/null)" || return 0
+	printf '%s\n' "$ft" | grep -q '"fttr0"' || return 1
+
+	fb="$(nft list flowtable bridge fw4 fb 2>/dev/null)" || return 0
+	printf '%s\n' "$fb" | grep -q '"fttr0"' || return 1
+
+	return 0
+}
+
+sync_fw4_for_fttr() {
+	local i=0
+
+	[ -x /sbin/fw4 ] || return 0
+	while [ "$i" -lt 30 ]; do
+		[ -d /sys/class/net/fttr0 ] || return 0
+		if [ -f /var/run/fw4.state ]; then
+			flowtable_has_fttr0 && return 0
+			if fttr_has_bridge_port; then
+				fw4 reload >/dev/null 2>&1
+				flowtable_has_fttr0 && return 0
+			fi
+		fi
+		i=$((i + 1))
+		sleep 2
+	done
+}
+
 case "$ACTION" in
 	add)
 		case "$INTERFACE" in
 			phy*-ap*|wlan*)
 				( sleep 2; [ -x /sbin/fw4 ] && fw4 reload >/dev/null 2>&1; [ -x /etc/init.d/zx279133-smp ] && /etc/init.d/zx279133-smp start >/dev/null 2>&1 ) &
+				;;
+			fttr[0-9]*)
+				(
+					if command -v flock >/dev/null 2>&1; then
+						flock -n 9 || exit 0
+					fi
+					sync_fw4_for_fttr
+				) 9>/var/lock/zx279133-fttr-offload.lock &
 				;;
 		esac
 		;;
