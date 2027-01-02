@@ -105,7 +105,7 @@ static int zx279132_mdio_c45_access(struct mii_bus *bus, int addr, int devad,
 		return -EINVAL;
 
 	mutex_lock(&eth->mdio_lock);
-	/* Preserve non-command bits, as in the factory C45 sequence. */
+	/* Preserve non-command bits across the two-phase C45 transaction. */
 	cmd = readl(eth->mdio + MDIO_CMD);
 	cmd &= ~(GENMASK(11, 0) | ZX_MDIO_CMD_START);
 	cmd |= ZX_MDIO_CMD_FACTORY | ZX_MDIO_CMD_C45 | (addr << 5) | devad;
@@ -189,6 +189,19 @@ static inline bool zx279132_is_zx279051(const struct phy_device *phydev)
 	return phydev && !phydev->is_c45 && phydev->phy_id == ZX279051_PHY_ID;
 }
 
+static inline bool zx279132_is_rtl822x_c45(const struct phy_device *phydev)
+{
+	u32 pma_id;
+
+	if (!phydev || !phydev->is_c45)
+		return false;
+
+	pma_id = phydev->c45_ids.device_ids[MDIO_MMD_PMAPMD];
+	return pma_id == 0x001cc838U || pma_id == 0x001cc840U ||
+	       pma_id == 0x001cc848U || pma_id == 0x001cc849U ||
+	       pma_id == 0x001cc84aU;
+}
+
 static int zx279132_mdio_register(struct zx279132_eth *eth)
 {
 	struct device_node *mdio_np;
@@ -213,9 +226,9 @@ static int zx279132_mdio_register(struct zx279132_eth *eth)
 	if (eth->phy_reset) {
 		of_property_read_u32(mdio_np, "reset-delay-us", &reset_us);
 		of_property_read_u32(mdio_np, "reset-post-delay-us", &reset_post_us);
-		msleep(DIV_ROUND_UP(reset_us, 1000));
+		msleep(DIV_ROUND_UP_ULL(reset_us, 1000));
 		gpiod_set_value_cansleep(eth->phy_reset, 0);
-		msleep(DIV_ROUND_UP(reset_post_us, 1000));
+		msleep(DIV_ROUND_UP_ULL(reset_post_us, 1000));
 	}
 
 	bus = devm_mdiobus_alloc(eth->dev);
@@ -1842,6 +1855,26 @@ static int zx279133_chip201_poll_reg(struct zx279132_eth *eth, u32 addr,
 	return -ETIMEDOUT;
 }
 
+static int zx279133_chip201_poll_reg_ne(struct zx279132_eth *eth, u32 addr,
+					u32 mask, u32 unexpected,
+					u32 timeout_ms)
+{
+	unsigned long deadline = jiffies + msecs_to_jiffies(timeout_ms);
+	u32 val = 0;
+	int ret;
+
+	do {
+		ret = zx279133_chip201_read(eth, addr, &val);
+		if (ret)
+			return ret;
+		if ((val & mask) != unexpected)
+			return 0;
+		usleep_range(50, 100);
+	} while (time_before(jiffies, deadline));
+
+	return -ETIMEDOUT;
+}
+
 static int zx279133_chip201_serdes201_init(struct zx279132_eth *eth)
 {
 	int i, ret;
@@ -1910,9 +1943,6 @@ static int zx279133_chip201_serdes051_init(struct zx279132_eth *eth,
 				break;
 			case 20:
 				val = 0x00000001U;
-				break;
-			case 31:
-				val = 0x800000c8U;
 				break;
 			default:
 				break;
@@ -2212,11 +2242,21 @@ static int zx279133_chip201_xmac3_config(struct zx279132_eth *eth,
 		if (ret)
 			goto out_unlock;
 
-		(void)zx279133_chip201_poll_reg(eth,
-						CHIP201_XPCS_REG(3, 0x0e0040),
-						0x7U << 2, 0x0U, 20);
+		/*
+		 * Pulse LPOWER and wait for PSEQ_STATE (bits [4:2]) to leave
+		 * PSEQ_GOOD (4) before releasing low power and waiting for
+		 * PSEQ_GOOD again.
+		 */
+		(void)zx279133_chip201_poll_reg_ne(eth,
+						   CHIP201_XPCS_REG(3, 0x0e0040),
+						   0x7U << 2, 4U << 2, 80);
 		ret = zx279133_chip201_modify(eth, CHIP201_XPCS_REG(3, 0x0c0000),
 					      0, BIT(11));
+		if (ret)
+			goto out_unlock;
+		(void)zx279133_chip201_poll_reg(eth,
+						CHIP201_XPCS_REG(3, 0x0e0040),
+						0x7U << 2, 4U << 2, 50);
 		ret = ret ?: zx279133_chip201_modify(eth,
 						     CHIP201_XPCS_REG(3, 0x7e0004),
 						     2U << 1, 0x6U);
@@ -2540,7 +2580,7 @@ static int zx279132_rtl822x_serdes_setup(struct phy_device *phydev)
 	__set_bit(PHY_INTERFACE_MODE_2500BASEX, phydev->possible_interfaces);
 	__set_bit(PHY_INTERFACE_MODE_SGMII, phydev->possible_interfaces);
 
-	/* Factory phy_rlt8226_serdes_setting_flow() skips an unchanged option. */
+	/* Skip rewriting the SerDes option register if already in auto mode. */
 	ret = phy_read_mmd(phydev, MDIO_MMD_VEND1, 0x697a);
 	if (ret < 0)
 		return ret;
@@ -2602,6 +2642,16 @@ static int zx279132_detect_rtl822x_sds_mode(struct phy_device *phydev, int speed
 				       ZX_RTL822X_SDS_SGMII;
 }
 
+static int zx279132_select_xmac_sds_mode(struct phy_device *phydev, int speed,
+					 int cur_sds_mode)
+{
+	if (zx279132_is_zx279051(phydev))
+		return (speed == SPEED_2500) ? ZX_RTL822X_SDS_2500BASEX :
+					       ZX_RTL822X_SDS_SGMII;
+
+	return zx279132_detect_rtl822x_sds_mode(phydev, speed, cur_sds_mode);
+}
+
 static bool zx279132_port_pcs_up(struct zx279132_port *zp, u32 *raw_sts)
 {
 	struct zx279132_eth *eth = zp->eth;
@@ -2630,16 +2680,12 @@ static void zx279132_xmac_apply_link(struct zx279132_port *zp,
 				     bool force_reconfig)
 {
 	struct zx279132_eth *eth = zp->eth;
-	bool is_051 = zx279132_is_zx279051(phydev);
-	int opt, sds_mode;
+	int opt, sds_mode, ret;
 	int speed = (phydev->speed == SPEED_UNKNOWN) ? SPEED_1000 : phydev->speed;
 	int duplex = (phydev->duplex == DUPLEX_UNKNOWN) ? DUPLEX_FULL : phydev->duplex;
 	bool pcs_up = zx279132_port_pcs_up(zp, NULL);
 
-	if (is_051) {
-		sds_mode = (speed == SPEED_2500) ? ZX_RTL822X_SDS_2500BASEX :
-						   ZX_RTL822X_SDS_SGMII;
-	} else {
+	if (!zx279132_is_zx279051(phydev)) {
 		opt = phy_read_mmd(phydev, MDIO_MMD_VEND1, 0x697a);
 		if (opt >= 0 && (opt & 0x3f) != 0) {
 			opt = zx279132_rtl822x_serdes_setup(phydev);
@@ -2652,11 +2698,10 @@ static void zx279132_xmac_apply_link(struct zx279132_port *zp,
 			msleep(20);
 			force_reconfig = true;
 		}
-
-		sds_mode = zx279132_detect_rtl822x_sds_mode(phydev,
-							    phydev->speed,
-							    zp->cur_sds_mode);
 	}
+
+	sds_mode = zx279132_select_xmac_sds_mode(phydev, phydev->speed,
+						 zp->cur_sds_mode);
 
 	if (!force_reconfig &&
 	    zp->cur_sds_mode == sds_mode &&
@@ -2681,12 +2726,26 @@ static void zx279132_xmac_apply_link(struct zx279132_port *zp,
 	}
 
 	if (zp->miniolt_tpid && eth->has_chip201) {
-		zx279133_chip201_xmac3_config(eth, sds_mode, speed, duplex,
-					      true);
+		ret = zx279133_chip201_xmac3_config(eth, sds_mode, speed,
+						    duplex, true);
+		if (ret) {
+			netdev_err(zp->ndev,
+				   "Chip_201 XMAC3 config failed: %d\n", ret);
+			zp->cur_sds_mode = -1;
+			zp->xmac_pcs_up = false;
+			return;
+		}
 		zx279133_chip201_update_shaper(zp, speed);
 	} else {
-		zx279132_xmac_hw_config(eth, zp->mac_id, sds_mode, speed,
-					duplex, true);
+		ret = zx279132_xmac_hw_config(eth, zp->mac_id, sds_mode, speed,
+					      duplex, true);
+		if (ret) {
+			netdev_err(zp->ndev, "XMAC%u config failed: %d\n",
+				   zp->mac_id, ret);
+			zp->cur_sds_mode = -1;
+			zp->xmac_pcs_up = false;
+			return;
+		}
 	}
 	zp->cur_sds_mode = sds_mode;
 	zp->cur_xmac_speed = speed;
@@ -2728,12 +2787,8 @@ static void zx279132_xmac_pcs_work(struct work_struct *work)
 		}
 	}
 
-	if (zx279132_is_zx279051(phydev))
-		sds_mode = (zp->speed == SPEED_2500) ? ZX_RTL822X_SDS_2500BASEX :
-						       ZX_RTL822X_SDS_SGMII;
-	else
-		sds_mode = zx279132_detect_rtl822x_sds_mode(phydev, zp->speed,
-							    zp->cur_sds_mode);
+	sds_mode = zx279132_select_xmac_sds_mode(phydev, zp->speed,
+						 zp->cur_sds_mode);
 	pcs_up = zx279132_port_pcs_up(zp, &raw_pcs);
 
 	if (sds_mode != zp->cur_sds_mode) {
@@ -3663,10 +3718,7 @@ static int zx279132_open(struct net_device *ndev)
 			return -ENODEV;
 		}
 		/* The XMAC setup below uses RTL822x-specific vendor MMDs. */
-		if (phydev->is_c45 &&
-		    phydev->c45_ids.device_ids[MDIO_MMD_PMAPMD] != 0x001cc838 &&
-		    phydev->c45_ids.device_ids[MDIO_MMD_PMAPMD] != 0x001cc849 &&
-		    phydev->c45_ids.device_ids[MDIO_MMD_PMAPMD] != 0x001cc84a) {
+		if (phydev->is_c45 && !zx279132_is_rtl822x_c45(phydev)) {
 			netdev_err(ndev, "unsupported C45 PHY PMA ID 0x%08x\n",
 				   phydev->c45_ids.device_ids[MDIO_MMD_PMAPMD]);
 			put_device(&phydev->mdio.dev);
