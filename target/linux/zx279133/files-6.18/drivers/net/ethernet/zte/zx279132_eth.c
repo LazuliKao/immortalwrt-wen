@@ -182,6 +182,13 @@ static int zx279132_mdio_write(struct mii_bus *bus, int addr, int reg, u16 val)
 	return ret;
 }
 
+#define ZX279051_PHY_ID		0x000084b9U
+
+static inline bool zx279132_is_zx279051(const struct phy_device *phydev)
+{
+	return phydev && !phydev->is_c45 && phydev->phy_id == ZX279051_PHY_ID;
+}
+
 static int zx279132_mdio_register(struct zx279132_eth *eth)
 {
 	struct device_node *mdio_np;
@@ -1904,6 +1911,9 @@ static int zx279133_chip201_serdes051_init(struct zx279132_eth *eth,
 			case 20:
 				val = 0x00000001U;
 				break;
+			case 31:
+				val = 0x800000c8U;
+				break;
 			default:
 				break;
 			}
@@ -2213,6 +2223,10 @@ static int zx279133_chip201_xmac3_config(struct zx279132_eth *eth,
 		ret = ret ?: zx279133_chip201_modify(eth,
 						     CHIP201_XPCS_REG(3, 0x7c0000),
 						     0, BIT(12));
+		/*
+		 * Keep CL37 in-band SGMII AN enabled (MAC_AUTO_SW + BMCR_ANENABLE,
+		 * SGMII_LINK_STS cleared) so ZX279051's internal XPCS converges.
+		 */
 		ret = ret ?: zx279133_chip201_modify(eth,
 						     CHIP201_XPCS_REG(3, 0x7e0004),
 						     BIT(0), BIT(4));
@@ -2616,24 +2630,33 @@ static void zx279132_xmac_apply_link(struct zx279132_port *zp,
 				     bool force_reconfig)
 {
 	struct zx279132_eth *eth = zp->eth;
+	bool is_051 = zx279132_is_zx279051(phydev);
 	int opt, sds_mode;
 	int speed = (phydev->speed == SPEED_UNKNOWN) ? SPEED_1000 : phydev->speed;
 	int duplex = (phydev->duplex == DUPLEX_UNKNOWN) ? DUPLEX_FULL : phydev->duplex;
 	bool pcs_up = zx279132_port_pcs_up(zp, NULL);
 
-	opt = phy_read_mmd(phydev, MDIO_MMD_VEND1, 0x697a);
-	if (opt >= 0 && (opt & 0x3f) != 0) {
-		opt = zx279132_rtl822x_serdes_setup(phydev);
-		if (opt < 0) {
-			netdev_err(zp->ndev, "RTL822x SerDes setup failed: %d\n", opt);
-			return;
+	if (is_051) {
+		sds_mode = (speed == SPEED_2500) ? ZX_RTL822X_SDS_2500BASEX :
+						   ZX_RTL822X_SDS_SGMII;
+	} else {
+		opt = phy_read_mmd(phydev, MDIO_MMD_VEND1, 0x697a);
+		if (opt >= 0 && (opt & 0x3f) != 0) {
+			opt = zx279132_rtl822x_serdes_setup(phydev);
+			if (opt < 0) {
+				netdev_err(zp->ndev,
+					   "RTL822x SerDes setup failed: %d\n",
+					   opt);
+				return;
+			}
+			msleep(20);
+			force_reconfig = true;
 		}
-		msleep(20);
-		force_reconfig = true;
-	}
 
-	sds_mode = zx279132_detect_rtl822x_sds_mode(phydev, phydev->speed,
-						    zp->cur_sds_mode);
+		sds_mode = zx279132_detect_rtl822x_sds_mode(phydev,
+							    phydev->speed,
+							    zp->cur_sds_mode);
+	}
 
 	if (!force_reconfig &&
 	    zp->cur_sds_mode == sds_mode &&
@@ -2705,8 +2728,12 @@ static void zx279132_xmac_pcs_work(struct work_struct *work)
 		}
 	}
 
-	sds_mode = zx279132_detect_rtl822x_sds_mode(phydev, zp->speed,
-						    zp->cur_sds_mode);
+	if (zx279132_is_zx279051(phydev))
+		sds_mode = (zp->speed == SPEED_2500) ? ZX_RTL822X_SDS_2500BASEX :
+						       ZX_RTL822X_SDS_SGMII;
+	else
+		sds_mode = zx279132_detect_rtl822x_sds_mode(phydev, zp->speed,
+							    zp->cur_sds_mode);
 	pcs_up = zx279132_port_pcs_up(zp, &raw_pcs);
 
 	if (sds_mode != zp->cur_sds_mode) {
@@ -3661,11 +3688,13 @@ static int zx279132_open(struct net_device *ndev)
 			return ret;
 		}
 		msleep(20);
-		ret = zx279132_rtl822x_init(phydev);
-		if (ret < 0) {
-			netdev_err(ndev, "RTL822x initialization failed: %d\n", ret);
-			phy_disconnect(phydev);
-			return ret;
+		if (!zx279132_is_zx279051(phydev)) {
+			ret = zx279132_rtl822x_init(phydev);
+			if (ret < 0) {
+				netdev_err(ndev, "RTL822x initialization failed: %d\n", ret);
+				phy_disconnect(phydev);
+				return ret;
+			}
 		}
 	} else {
 		phydev = of_phy_connect(ndev, zp->phy_np, zx279132_adjust_link,
